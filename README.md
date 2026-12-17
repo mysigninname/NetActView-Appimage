@@ -1,5 +1,7 @@
 # NetactView-Appimage
 
+Netactview is a graphical network connections viewer similar in functionality with netstat. It includes features like process information, host name retrieval, automatic refresh, sorting, filtering and csv save.
+
 https://netactview.sourceforge.net/download.html#download
 
 http://sourceforge.net/projects/netactview/files/netactview/netactview-0.6.4/netactview-0.6.4.tar.bz2/download
