@@ -1,13 +1,119 @@
-# NetactView-Appimage
+# NetactView
 
-Netactview is a graphical network connections viewer similar in functionality with netstat. It includes features like process information, host name retrieval, automatic refresh, sorting, filtering and csv save.
+NetactView displays Linux TCP and UDP connections and associated process
+details. The Qt 6 application supports native Wayland and X11 without the
+legacy GNOME 2 or GTK dependencies.
 
-https://netactview.sourceforge.net/download.html#download
+The interface includes IPv4 and IPv6 monitoring, filtering and sorting,
+configurable columns, connection highlighting and closed-connection tracking,
+network byte totals and rates, clipboard copying, text and CSV export, and
+persistent settings. Reverse DNS is opt-in. CSV fields that could be
+interpreted as spreadsheet formulas are prefixed with an apostrophe. Connection
+and process visibility depends on Linux permissions and namespaces. The GUI
+refuses to run as root.
 
-http://sourceforge.net/projects/netactview/files/netactview/netactview-0.6.4/netactview-0.6.4.tar.bz2/download
+Enable **Edit > Resolve host names** to perform reverse DNS lookups and show
+the Remote Host column. Lookups contact the configured resolver; the optional
+Local Host column can be enabled under **View > Columns**.
 
-https://netactview.sourceforge.net/
+The color scheme follows the desktop appearance portal when available, with
+a KDE color-configuration fallback. **View > Color scheme** also allows an
+explicit light or dark palette. The bundled palette is not the native Breeze
+widget style and does not reproduce every desktop color.
 
-https://sourceforge.net/p/netactview/code/
+Translations from the original application are reused for matching strings in
+Estonian, Italian, Portuguese, Romanian and Russian; new or unmatched strings
+remain in English. This is not yet a complete feature-parity or security audit
+of the legacy application.
 
-I want to create a uruntime-based appimage, further details available here: https://github.com/VHSgunzo/uruntime, cloned from source here: git clone https://github.com/VHSgunzo/uruntime.git && cd uruntime of NetactView so that it can run on any x86 systems with any linux os installed. I will be building this in github. using sharun https://github.com/VHSgunzo/sharun/releases/tag/v0.8.1. I need a full workflow .yml file; not a snippet. I don't need explanations. Once the appimage is built I would like a test environment to be created and the appimage to be tested within this workflow. I want the workflow to continue the build, test, amend (based on errors) loop until an appimage artifact has been produced.
+## Build and test
+
+Install a C/C++ compiler, CMake, make, pkg-config, gettext, Qt 6 Widgets,
+Network, Concurrent and Test development packages, GLib and libgtop
+development packages, and the Qt 6 Wayland runtime plugin. On Ubuntu:
+
+```sh
+sudo apt install build-essential cmake pkg-config gettext qt6-base-dev qt6-wayland libglib2.0-dev libgtop2-dev libgl1-mesa-dev
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+make -C tests check
+./build/netactview-qt
+```
+
+The tests use `/proc` and live local sockets and do not require root.
+
+## AppImage
+
+`.github/workflows/appimage.yml` builds an x86_64 AppImage using sharun v0.8.1
+and uruntime v0.8.5, verifies their SHA-256 hashes, tests the source, and starts
+the image as an unprivileged user under both X11 and headless Weston in a clean
+Ubuntu 22.04 container. A successful run uploads the image as a workflow
+artifact. Failures stop the workflow for investigation; it does not attempt
+automatic source modifications.
+
+The version is defined in `CMakeLists.txt`. It is embedded in the application
+and AppImage, and used in the default filename
+`NetactView-<version>-x86_64.AppImage`. Run the application with `--version`
+to display it.
+
+For a local build, install `pax-utils`, `python3-pyelftools`, `squashfs-tools`
+and Qt 6 platform plugins, then supply the verified executables to the packer:
+
+```sh
+python3 tools/build-appimage.py --binary build/netactview-qt \
+  --helper build/netactview-helper \
+  --sharun /path/to/sharun-x86_64 --runtime /path/to/uruntime-appimage-squashfs-lite-x86_64 \
+  --work-dir appimage-work
+```
+
+The work directory and output file must not already exist; use `--output` to
+choose a different filename. Where FUSE
+is unavailable, start the image with `--appimage-extract-and-run`. The image
+has been smoke-tested on Ubuntu 22.04 and 24.04, not every distribution or
+architecture.
+
+## Optional privileged process details
+
+The AppImage includes a self-contained helper installer. Choose **Edit >
+Install privileged helper...**, review the destination paths, and approve the
+administrator authentication prompt. Only install it if you trust the
+AppImage. It copies the helper to `/usr/local/libexec/netactview-helper` and
+its policy to `/usr/share/polkit-1/actions/`, owned by root. A polkit
+authentication agent and `/usr/bin/pkexec` are required. Installing or updating
+the helper is separate from authorizing process inspection. The installer is
+temporarily copied to `/tmp` so that polkit can access it even when the
+AppImage is mounted using FUSE; `/tmp` must allow executable files.
+
+For native builds, the helper can instead be installed with CMake. Configure
+the final prefix before building and install as root:
+
+```sh
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DNETACTVIEW_INSTALL_HELPER=ON
+cmake --build build
+sudo cmake --install build
+```
+
+The helper and policy must be root-owned and installed under root-owned,
+non-writable directories. Choose **Edit > Authorize process details...** to
+request authorization; disable it to terminate the helper. Once authorized,
+the helper can read other users' process names and command lines until disabled
+or the GUI exits. It returns socket-owner details and performs no writes or
+arbitrary commands. It is not setuid. The GUI and helper must be built with the same installation prefix; changing the
+prefix only at install time is not supported. The policy directory defaults to
+`/usr/share/polkit-1/actions` and can be set at configure time using
+`NETACTVIEW_POLKIT_ACTIONS_DIR`.
+
+The helper has not undergone an independent security audit, and interactive
+authorization on KDE has not been verified. Cross-user access was tested with
+a temporary polkit rule in an isolated container, not with a real user
+authentication prompt.
+
+## Legacy source
+
+`legacy/` contains the recovered upstream Bazaar source, licensed
+GPL-2.0-or-later; see `legacy/COPYING`. The old GTK application depends on
+obsolete GNOME libraries and its root-restart feature has not been reviewed
+for modern security. Do not use it as a privileged application.
+
+Upstream: https://netactview.sourceforge.net/

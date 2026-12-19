@@ -1,0 +1,71 @@
+name: Build and test AppImage
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ gcc make pkg-config libglib2.0-dev libgtop2-dev libgl1-mesa-dev \
+            qt6-base-dev qt6-wayland gettext python3-pyelftools pax-utils squashfs-tools curl dbus
+      - name: Build and test source
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure
+          make -C tests check
+      - name: Download verified packaging tools
+        run: |
+          mkdir packaging-tools
+          curl --fail --location --retry 3 -o packaging-tools/sharun \
+            https://github.com/VHSgunzo/sharun/releases/download/v0.8.1/sharun-x86_64
+          curl --fail --location --retry 3 -o packaging-tools/uruntime \
+            https://github.com/VHSgunzo/uruntime/releases/download/v0.8.5/uruntime-appimage-squashfs-lite-x86_64
+          echo '18d970f56eca2c527ffd3993b161b6bc340055129db14b394a77cb67d8bbfff9  packaging-tools/sharun' | sha256sum --check
+          echo '95fcae18298788ee08e8fc29c4e33ac85dcd2b01fb631dda33d60b8ab8e5b4a5  packaging-tools/uruntime' | sha256sum --check
+          chmod +x packaging-tools/sharun packaging-tools/uruntime
+      - name: Build AppImage
+        id: appimage
+        run: |
+          version=$(cat build/version.txt)
+          python3 tools/build-appimage.py --binary build/netactview-qt --helper build/netactview-helper \
+            --sharun packaging-tools/sharun --runtime packaging-tools/uruntime \
+            --work-dir appimage-work
+          echo "filename=NetactView-${version}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Test privileged installer in a disposable container
+        run: |
+          docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/tests/installer_test.sh:/test.sh:ro" \
+            ubuntu:22.04 bash /test.sh /build/netactview-helper /build/org.netactview.inspect.policy
+      - name: Test without host Qt in a clean Ubuntu container
+        env:
+          IMAGE_NAME: ${{ steps.appimage.outputs.filename }}
+        run: |
+          docker run --rm \
+            -e IMAGE_NAME="$IMAGE_NAME" \
+            -v "$PWD/dist:/image:ro" -v "$PWD/tools/smoke-appimage.sh:/smoke-appimage.sh:ro" \
+            ubuntu:22.04 bash -c '
+              set -e
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq weston xvfb xauth xdotool
+              useradd -m tester
+              runuser -u tester -- bash /smoke-appimage.sh "/image/$IMAGE_NAME"
+            '
+      - name: Upload tested AppImage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: NetactView-${{ steps.appimage.outputs.version }}-x86_64
+          path: dist/${{ steps.appimage.outputs.filename }}
+          if-no-files-found: error

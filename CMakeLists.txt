@@ -1,0 +1,96 @@
+cmake_minimum_required(VERSION 3.16)
+project(NetactViewQt VERSION 0.1.0 LANGUAGES C CXX)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
+
+include(GNUInstallDirs)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
+pkg_check_modules(GTOP REQUIRED IMPORTED_TARGET libgtop-2.0)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent Network DBus)
+find_program(MSGFMT_EXECUTABLE msgfmt REQUIRED)
+
+set(TRANSLATION_FILES)
+foreach(language et it pt ro ru)
+    set(mo "${CMAKE_CURRENT_BINARY_DIR}/locale/${language}/LC_MESSAGES/netactview.mo")
+    add_custom_command(OUTPUT "${mo}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/locale/${language}/LC_MESSAGES"
+        COMMAND ${MSGFMT_EXECUTABLE} -o "${mo}" "${CMAKE_CURRENT_SOURCE_DIR}/legacy/po/${language}.po"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/legacy/po/${language}.po")
+    list(APPEND TRANSLATION_FILES "${mo}")
+    install(FILES "${mo}" DESTINATION "${CMAKE_INSTALL_DATADIR}/locale/${language}/LC_MESSAGES")
+endforeach()
+add_custom_target(translations ALL DEPENDS ${TRANSLATION_FILES})
+
+option(NETACTVIEW_INSTALL_HELPER "Install the privileged process-inspection helper and polkit policy" OFF)
+set(NETACTVIEW_HELPER_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-helper")
+set(NETACTVIEW_POLKIT_ACTIONS_DIR "/usr/share/polkit-1/actions" CACHE PATH "System polkit action directory")
+set(NETACTVIEW_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.inspect.policy")
+foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH)
+    if(NOT "${${path}}" MATCHES "^/[a-zA-Z0-9_./-]+$" OR "${${path}}" MATCHES "(^|/)\\.\\.(/|$)")
+        message(FATAL_ERROR "Unsafe installation path: ${${path}}")
+    endif()
+endforeach()
+configure_file(data/org.netactview.inspect.policy.in org.netactview.inspect.policy @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy" NETACTVIEW_POLICY_XML)
+configure_file(helper/policy.h.in policy.h @ONLY)
+
+add_library(netactview_backend STATIC
+    legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
+target_include_directories(netactview_backend PUBLIC legacy/src)
+target_link_libraries(netactview_backend PUBLIC PkgConfig::GLIB PkgConfig::GTOP)
+
+add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
+set_target_properties(netactview-qt PROPERTIES AUTOMOC ON)
+target_compile_features(netactview-qt PRIVATE cxx_std_17)
+target_compile_definitions(netactview-qt PRIVATE
+    NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
+    NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
+    NETACTVIEW_VERSION="${PROJECT_VERSION}"
+    NETACTVIEW_LOCALE_DIR="${CMAKE_INSTALL_FULL_DATADIR}/locale")
+add_dependencies(netactview-qt translations)
+target_link_libraries(netactview-qt PRIVATE netactview_backend Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::DBus)
+
+add_executable(netactview-helper helper/main.cpp helper/install.cpp)
+target_compile_features(netactview-helper PRIVATE cxx_std_17)
+target_include_directories(netactview-helper PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(netactview-helper PRIVATE
+    NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
+    NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}")
+target_compile_options(netactview-helper PRIVATE -fstack-protector-strong)
+target_link_options(netactview-helper PRIVATE -static-pie -Wl,-z,noexecstack)
+if(NETACTVIEW_INSTALL_HELPER)
+    install(TARGETS netactview-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy"
+            DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
+endif()
+
+install(TARGETS netactview-qt RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/netactview-qt.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES legacy/data/netactview.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps RENAME netactview-qt.png)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME version COMMAND netactview-qt --version)
+    set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Net Activity Viewer ${PROJECT_VERSION}")
+    find_package(Qt6 6.2 REQUIRED COMPONENTS Test)
+    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
+    set_target_properties(qt-ui-test PROPERTIES AUTOMOC ON)
+    target_compile_features(qt-ui-test PRIVATE cxx_std_17)
+    target_compile_definitions(qt-ui-test PRIVATE
+        NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
+        NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}")
+    target_include_directories(qt-ui-test PRIVATE src)
+    target_link_libraries(qt-ui-test PRIVATE netactview_backend Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test Qt6::DBus)
+    find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
+    if(DBUS_RUN_SESSION_EXECUTABLE)
+        add_test(NAME qt-ui COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- $<TARGET_FILE:qt-ui-test>)
+    else()
+        add_test(NAME qt-ui COMMAND qt-ui-test)
+    endif()
+    set_tests_properties(qt-ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME helper-protocol
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py $<TARGET_FILE:netactview-helper>)
+    endif()
+endif()

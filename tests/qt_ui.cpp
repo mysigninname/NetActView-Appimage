@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "mainwindow.h"
+#include "csv.h"
+#include "installer.h"
+#include "theme.h"
+
+#include <QAbstractItemModel>
+#include <QAbstractButton>
+#include <QAction>
+#include <QLineEdit>
+#include <QHostInfo>
+#include <QMessageBox>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QFile>
+#include <QDBusConnection>
+#include <QDBusVariant>
+#include <QTableView>
+#include <QTimer>
+#include <QtTest>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+class FakePortal : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.portal.Settings")
+public slots:
+    QDBusVariant Read(const QString &, const QString &)
+    {
+        return QDBusVariant(QVariant::fromValue(QDBusVariant(QVariant::fromValue(1u))));
+    }
+signals:
+    void SettingChanged(const QString &group, const QString &key, const QDBusVariant &value);
+};
+
+class UiTest : public QObject
+{
+    Q_OBJECT
+private slots:
+    void initTestCase()
+    {
+        QCoreApplication::setOrganizationName(QStringLiteral("NetactViewTests"));
+        QCoreApplication::setApplicationName(QStringLiteral("QtUi"));
+        QStandardPaths::setTestModeEnabled(true);
+    }
+
+    void init()
+    {
+        QSettings settings;
+        settings.clear();
+        settings.sync();
+    }
+
+    void csvEscapesUntrustedText()
+    {
+        QCOMPARE(csvField("a,b\"c\n"), QString("\"a,b\"\"c\n\""));
+        QCOMPARE(csvField("  =1+1"), QString("\"'  =1+1\""));
+        QCOMPARE(csvField("\ttext"), QString("\"'\ttext\""));
+        QCOMPARE(csvField("normal"), QString("\"normal\""));
+    }
+
+    void stagesInstallerWithAccessiblePermissions()
+    {
+        QTemporaryDir sourceDir;
+        QTemporaryDir stagingDir;
+        QVERIFY(sourceDir.isValid());
+        QVERIFY(stagingDir.isValid());
+        const QString source = sourceDir.filePath(QStringLiteral("helper"));
+        QFile input(source);
+        QVERIFY(input.open(QIODevice::WriteOnly));
+        QCOMPARE(input.write("test helper"), qint64(11));
+        input.close();
+        QString error;
+        const QString staged = stageInstaller(source, stagingDir, error);
+        QVERIFY2(!staged.isEmpty(), qPrintable(error));
+        QFile output(staged);
+        QVERIFY(output.open(QIODevice::ReadOnly));
+        QCOMPARE(output.readAll(), QByteArray("test helper"));
+        const auto dirMode = QFile::permissions(stagingDir.path());
+        QVERIFY(dirMode & QFile::ExeOther);
+        QVERIFY(!(dirMode & QFile::WriteOther));
+        const auto fileMode = QFile::permissions(staged);
+        QVERIFY(fileMode & QFile::ExeOther);
+        QVERIFY(!(fileMode & QFile::WriteOther));
+        const QString missing = stageInstaller(sourceDir.filePath(QStringLiteral("missing")), stagingDir, error);
+        QVERIFY(missing.isEmpty());
+        QVERIFY(!error.isEmpty());
+    }
+
+    void installsBundledHelperWithPolkit()
+    {
+        const QString helperPath = qEnvironmentVariable("NETACTVIEW_TEST_INSTALL_HELPER");
+        if (helperPath.isEmpty())
+            QSKIP("No separately configured polkit installation test");
+        QTemporaryDir appDir;
+        QVERIFY(appDir.isValid());
+        QVERIFY(QDir().mkpath(appDir.filePath(QStringLiteral("shared/libexec"))));
+        QVERIFY(QFile::copy(helperPath, appDir.filePath(QStringLiteral("shared/libexec/netactview-helper"))));
+        const QByteArray oldSharunDir = qgetenv("SHARUN_DIR");
+        const bool hadSharunDir = qEnvironmentVariableIsSet("SHARUN_DIR");
+        struct RestoreEnv {
+            QByteArray value;
+            bool existed;
+            ~RestoreEnv() { if (existed) qputenv("SHARUN_DIR", value); else qunsetenv("SHARUN_DIR"); }
+        } restore{oldSharunDir, hadSharunDir};
+        qputenv("SHARUN_DIR", QFile::encodeName(appDir.path()));
+        MainWindow window;
+        window.show();
+        auto *action = window.findChild<QAction *>(QStringLiteral("installPrivilegedHelper"));
+        QVERIFY(action);
+        bool confirmed = false, completed = false;
+        QString failure;
+        QTimer dialogs;
+        connect(&dialogs, &QTimer::timeout, &window, [&] {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            if (dialog->standardButtons() & QMessageBox::Yes) {
+                confirmed = true;
+                dialog->button(QMessageBox::Yes)->click();
+            } else {
+                completed = true;
+                if (dialog->icon() != QMessageBox::Information)
+                    failure = dialog->text();
+                dialog->accept();
+            }
+        });
+        dialogs.start(50);
+        action->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(completed, 15000);
+        QVERIFY(confirmed);
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+    }
+
+    void networkStatisticsTrackRatesAndCounterReset()
+    {
+        NetworkStatistics stats;
+        QCOMPARE(stats.update(100, 200, 0),
+                 QStringLiteral("Received: 0 bytes (+0 bytes/s); sent: 0 bytes (+0 bytes/s)."));
+        QCOMPARE(stats.update(130, 260, 2000),
+                 QStringLiteral("Received: 30 bytes (+15 bytes/s); sent: 60 bytes (+30 bytes/s)."));
+        QCOMPARE(stats.update(1, 2, 3000),
+                 QStringLiteral("Received: 0 bytes (+0 bytes/s); sent: 0 bytes (+0 bytes/s)."));
+    }
+
+    void themeFollowsPortalAndAllowsOverride()
+    {
+        MainWindow window;
+        auto *theme = window.findChild<ThemeManager *>();
+        QVERIFY(theme);
+        theme->setPreference(QStringLiteral("system"));
+        QVERIFY(QMetaObject::invokeMethod(theme, "settingChanged", Qt::DirectConnection,
+                                         Q_ARG(QString, QStringLiteral("org.freedesktop.appearance")),
+                                         Q_ARG(QString, QStringLiteral("color-scheme")),
+                                         Q_ARG(QDBusVariant, QDBusVariant(QVariant::fromValue(1u)))));
+        QVERIFY(qApp->palette().color(QPalette::Window).lightness() < 128);
+        theme->setPreference(QStringLiteral("light"));
+        QVERIFY(qApp->palette().color(QPalette::Window).lightness() >= 128);
+        theme->setPreference(QStringLiteral("dark"));
+        QVERIFY(qApp->palette().color(QPalette::Window).lightness() < 128);
+        theme->setPreference(QStringLiteral("system"));
+        QVERIFY(QMetaObject::invokeMethod(theme, "settingChanged", Qt::DirectConnection,
+                                         Q_ARG(QString, QStringLiteral("org.freedesktop.appearance")),
+                                         Q_ARG(QString, QStringLiteral("color-scheme")),
+                                         Q_ARG(QDBusVariant, QDBusVariant(QVariant::fromValue(2u)))));
+        QVERIFY(qApp->palette().color(QPalette::Window).lightness() >= 128);
+    }
+
+    void filterTextRemainsReadableWhenThemesChange()
+    {
+        MainWindow window;
+        window.show();
+        auto *theme = window.findChild<ThemeManager *>();
+        auto *filter = window.findChild<QLineEdit *>(QStringLiteral("filter"));
+        QVERIFY(theme && filter);
+        filter->setText(QStringLiteral("search"));
+        theme->setPreference(QStringLiteral("dark"));
+        QTRY_COMPARE(filter->palette().color(QPalette::Text), QColor(Qt::white));
+        QVERIFY(filter->palette().color(QPalette::Base).lightness() < 128);
+        theme->setPreference(QStringLiteral("light"));
+        QTRY_VERIFY(filter->palette().color(QPalette::Text).lightness() < 128);
+        QVERIFY(filter->palette().color(QPalette::Base).lightness() >= 128);
+    }
+
+    void hostnameColumnsAppearWhenResolutionEnabled()
+    {
+        const QHostInfo loopback = QHostInfo::fromName(QStringLiteral("127.0.0.1"));
+        if (loopback.error() != QHostInfo::NoError || loopback.hostName().isEmpty())
+            QSKIP("Loopback reverse lookup is unavailable on this system");
+        int listener = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(listener >= 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        QCOMPARE(bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+        QCOMPARE(listen(listener, 1), 0);
+        socklen_t length = sizeof(address);
+        QCOMPARE(getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length), 0);
+        int client = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(client >= 0);
+        QCOMPARE(::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("connections"));
+        auto *filter = window.findChild<QLineEdit *>(QStringLiteral("filter"));
+        auto *dns = window.findChild<QAction *>(QStringLiteral("resolveHostNames"));
+        auto *remote = window.findChild<QAction *>(QStringLiteral("column10"));
+        QVERIFY(table && filter && dns && remote);
+        QVERIFY(!table->isColumnHidden(10));
+        remote->setChecked(false);
+        QVERIFY(table->isColumnHidden(10));
+        filter->setText(QString::number(ntohs(address.sin_port)));
+        dns->setChecked(true);
+        QVERIFY(!table->isColumnHidden(10));
+        auto resolvedRemote = [&]() {
+            for (int row = 0; row < table->model()->rowCount(); ++row) {
+                if (table->model()->index(row, 4).data().toString() == QStringLiteral("127.0.0.1") &&
+                    table->model()->index(row, 10).data().toString() == loopback.hostName())
+                    return true;
+            }
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(resolvedRemote(), 10000);
+        dns->setChecked(false);
+        QCOMPARE(close(client), 0);
+        QCOMPARE(close(listener), 0);
+    }
+
+    void themeReceivesPortalUpdates()
+    {
+        qRegisterMetaType<QDBusVariant>();
+        QDBusConnection bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected() || !bus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")))
+            QSKIP("A private D-Bus session is required for the portal test");
+        FakePortal portal;
+        QVERIFY(bus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"), &portal,
+                                   QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+        {
+            MainWindow window;
+            auto *theme = window.findChild<ThemeManager *>();
+            QVERIFY(theme);
+            theme->setPreference(QStringLiteral("system"));
+            QTRY_VERIFY_WITH_TIMEOUT(qApp->palette().color(QPalette::Window).lightness() < 128, 3000);
+            emit portal.SettingChanged(QStringLiteral("org.freedesktop.appearance"),
+                                       QStringLiteral("color-scheme"), QDBusVariant(QVariant::fromValue(2u)));
+            QTRY_VERIFY_WITH_TIMEOUT(qApp->palette().color(QPalette::Window).lightness() >= 128, 3000);
+        }
+        bus.unregisterObject(QStringLiteral("/org/freedesktop/portal/desktop"));
+        bus.unregisterService(QStringLiteral("org.freedesktop.portal.Desktop"));
+    }
+
+    void systemLightOverridesInitiallyDarkPalette()
+    {
+        const QPalette original = qApp->palette();
+        QPalette dark = original;
+        dark.setColor(QPalette::Window, Qt::black);
+        qApp->setPalette(dark);
+        {
+            MainWindow window;
+            auto *theme = window.findChild<ThemeManager *>();
+            QVERIFY(theme);
+            theme->setPreference(QStringLiteral("system"));
+            QVERIFY(QMetaObject::invokeMethod(theme, "settingChanged", Qt::DirectConnection,
+                                             Q_ARG(QString, QStringLiteral("org.freedesktop.appearance")),
+                                             Q_ARG(QString, QStringLiteral("color-scheme")),
+                                             Q_ARG(QDBusVariant, QDBusVariant(QVariant::fromValue(2u)))));
+            QVERIFY(qApp->palette().color(QPalette::Window).lightness() >= 128);
+        }
+        qApp->setPalette(original);
+    }
+
+    void themeUsesKdeColorsWhenPortalHasNoPreference()
+    {
+        QTemporaryDir config;
+        QVERIFY(config.isValid());
+        const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+        const bool hadConfig = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+        const QPalette original = qApp->palette();
+        struct Restore {
+            QByteArray oldConfig;
+            bool hadConfig;
+            QPalette palette;
+            ~Restore() {
+                if (hadConfig) qputenv("XDG_CONFIG_HOME", oldConfig);
+                else qunsetenv("XDG_CONFIG_HOME");
+                QStandardPaths::setTestModeEnabled(true);
+                qApp->setPalette(palette);
+            }
+        } restore{oldConfig, hadConfig, original};
+        qputenv("XDG_CONFIG_HOME", QFile::encodeName(config.path()));
+        QStandardPaths::setTestModeEnabled(false);
+        QCOMPARE(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation), config.path());
+        QFile kde(config.filePath(QStringLiteral("kdeglobals")));
+        QVERIFY(kde.open(QIODevice::WriteOnly));
+        QCOMPARE(kde.write("[Colors:Window]\nBackgroundNormal=49,54,59\n"), qint64(42));
+        kde.close();
+        MainWindow window;
+        auto *theme = window.findChild<ThemeManager *>();
+        QVERIFY(theme);
+        theme->setPreference(QStringLiteral("system"));
+        QVERIFY(qApp->palette().color(QPalette::Window).lightness() < 128);
+        QVERIFY(kde.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(kde.write("[Colors:Window]\nBackgroundNormal=240,240,240\n") > 0);
+        kde.close();
+        QVERIFY(QMetaObject::invokeMethod(theme, "refresh", Qt::DirectConnection));
+        QVERIFY(qApp->palette().color(QPalette::Window).lightness() >= 128);
+    }
+
+    void showsAndFiltersLiveSocket()
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(fd >= 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        QCOMPARE(bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+        socklen_t length = sizeof(address);
+        QCOMPARE(getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length), 0);
+        QCOMPARE(listen(fd, 1), 0);
+
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>("connections");
+        auto *filter = window.findChild<QLineEdit *>("filter");
+        QVERIFY(table);
+        QVERIFY(filter);
+        const QString port = QString::number(ntohs(address.sin_port));
+        filter->setText(port);
+        QTRY_VERIFY_WITH_TIMEOUT(table->model()->rowCount() > 0, 10000);
+        bool found = false;
+        for (int row = 0; row < table->model()->rowCount(); ++row) {
+            if (table->model()->index(row, 2).data().toString() == port &&
+                table->model()->index(row, 6).data().toString() == QString::number(getpid())) {
+                found = true;
+            }
+        }
+        QVERIFY(found);
+        filter->setText("netactview-test-nonexistent-filter");
+        QCOMPARE(table->model()->rowCount(), 0);
+        QCOMPARE(close(fd), 0);
+    }
+
+    void tracksClosedConnectionsAndPersistsSettings()
+    {
+        int first = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(first >= 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        QCOMPARE(bind(first, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+        QCOMPARE(listen(first, 1), 0);
+        socklen_t length = sizeof(address);
+        QCOMPARE(getsockname(first, reinterpret_cast<sockaddr *>(&address), &length), 0);
+        const QString firstPort = QString::number(ntohs(address.sin_port));
+        {
+            MainWindow window;
+            window.show();
+            auto *table = window.findChild<QTableView *>("connections");
+            auto *colors = window.findChild<QAction *>("showColors");
+            auto *closed = window.findChild<QAction *>("showClosed");
+            auto *caseSensitive = window.findChild<QAction *>("caseSensitiveFilter");
+            auto *filter = window.findChild<QLineEdit *>("filter");
+            QVERIFY(table && colors && closed && caseSensitive && filter);
+            auto findPort = [table](const QString &port) {
+                for (int row = 0; row < table->model()->rowCount(); ++row)
+                    if (table->model()->index(row, 2).data().toString() == port)
+                        return row;
+                return -1;
+            };
+            QTRY_VERIFY_WITH_TIMEOUT(findPort(firstPort) >= 0, 10000);
+            colors->setChecked(true);
+            int second = socket(AF_INET, SOCK_STREAM, 0);
+            QVERIFY(second >= 0);
+            address.sin_port = 0;
+            QCOMPARE(bind(second, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+            QCOMPARE(listen(second, 1), 0);
+            QCOMPARE(getsockname(second, reinterpret_cast<sockaddr *>(&address), &length), 0);
+            const QString secondPort = QString::number(ntohs(address.sin_port));
+            QTRY_VERIFY_WITH_TIMEOUT(findPort(secondPort) >= 0, 10000);
+            QVERIFY(table->model()->index(findPort(secondPort), 0).data(Qt::BackgroundRole).isValid());
+            table->selectRow(findPort(secondPort));
+            QTest::qWait(1300);
+            QVERIFY(!table->selectionModel()->selectedRows().isEmpty());
+            QCOMPARE(close(second), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(table->model()->index(findPort(secondPort), 3).data().toString(),
+                                      QStringLiteral("CLOSED"), 10000);
+            closed->setChecked(false);
+            QCOMPARE(findPort(secondPort), -1);
+            caseSensitive->setChecked(true);
+            filter->setText(QStringLiteral("Tcp"));
+            window.close();
+        }
+        {
+            MainWindow window;
+            QVERIFY(window.findChild<QAction *>("caseSensitiveFilter")->isChecked());
+            QVERIFY(!window.findChild<QAction *>("showClosed")->isChecked());
+            QCOMPARE(window.findChild<QLineEdit *>("filter")->text(), QStringLiteral("Tcp"));
+        }
+        QCOMPARE(close(first), 0);
+    }
+
+    void authorizedHelperShowsOtherUser()
+    {
+        const QString port = qEnvironmentVariable("NETACTVIEW_TEST_ROOT_PORT");
+        const QString pid = qEnvironmentVariable("NETACTVIEW_TEST_ROOT_PID");
+        if (port.isEmpty() || pid.isEmpty())
+            QSKIP("No separately configured polkit integration test");
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>("connections");
+        auto *authorization = window.findChild<QAction *>("authorizeProcessDetails");
+        QVERIFY(table);
+        QVERIFY(authorization);
+        auto matchingPid = [&]() {
+            for (int row = 0; row < table->model()->rowCount(); ++row) {
+                if (table->model()->index(row, 2).data().toString() == port)
+                    return table->model()->index(row, 6).data().toString();
+            }
+            return QString();
+        };
+        auto socketVisible = [&]() {
+            for (int row = 0; row < table->model()->rowCount(); ++row) {
+                if (table->model()->index(row, 2).data().toString() == port)
+                    return true;
+            }
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(socketVisible(), 10000);
+        QVERIFY(matchingPid().isEmpty());
+        authorization->setChecked(true);
+        QTRY_COMPARE_WITH_TIMEOUT(matchingPid(), pid, 15000);
+        authorization->setChecked(false);
+        QVERIFY(matchingPid().isEmpty());
+    }
+};
+
+QTEST_MAIN(UiTest)
+#include "qt_ui.moc"
