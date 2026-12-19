@@ -24,6 +24,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
+(
+    cd "$tmp"
+    "$image" --appimage-extract >"$tmp/extract.log" 2>&1
+    version=$(cat squashfs-root/VERSION)
+    if [[ -n ${2:-} && $version != "$2" ]]; then
+        echo "Unexpected AppImage version: $version" >&2
+        exit 1
+    fi
+    grep -Fxq "X-AppImage-Version=$version" squashfs-root/netactview-qt.desktop
+    [[ $(grep -c '^X-AppImage-Version=' squashfs-root/netactview-qt.desktop) -eq 1 ]]
+)
+
 xvfb-run -a bash -c '
     set -euo pipefail
     QT_QPA_PLATFORM=xcb QT_DEBUG_PLUGINS=1 "$1" --appimage-extract-and-run >"$2" 2>&1 &

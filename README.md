@@ -55,7 +55,8 @@ automatic source modifications.
 The version is defined in `CMakeLists.txt`. It is embedded in the application
 and AppImage, and used in the default filename
 `NetactView-<version>-x86_64.AppImage`. Run the application with `--version`
-to display it.
+to display it. The AppImage desktop entry also includes `X-AppImage-Version`
+for managers such as Gear Lever.
 
 For a local build, install `pax-utils`, `python3-pyelftools`, `squashfs-tools`
 and Qt 6 platform plugins, then supply the verified executables to the packer:

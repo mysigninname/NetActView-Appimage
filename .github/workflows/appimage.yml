@@ -51,9 +51,11 @@ jobs:
       - name: Test without host Qt in a clean Ubuntu container
         env:
           IMAGE_NAME: ${{ steps.appimage.outputs.filename }}
+          IMAGE_VERSION: ${{ steps.appimage.outputs.version }}
         run: |
           docker run --rm \
             -e IMAGE_NAME="$IMAGE_NAME" \
+            -e IMAGE_VERSION="$IMAGE_VERSION" \
             -v "$PWD/dist:/image:ro" -v "$PWD/tools/smoke-appimage.sh:/smoke-appimage.sh:ro" \
             ubuntu:22.04 bash -c '
               set -e
@@ -61,7 +63,7 @@ jobs:
               apt-get update -qq
               apt-get install -y -qq weston xvfb xauth xdotool
               useradd -m tester
-              runuser -u tester -- bash /smoke-appimage.sh "/image/$IMAGE_NAME"
+              runuser -u tester -- bash /smoke-appimage.sh "/image/$IMAGE_NAME" "$IMAGE_VERSION"
             '
       - name: Upload tested AppImage
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

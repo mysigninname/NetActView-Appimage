@@ -44,7 +44,11 @@ def main():
     (helperdir / "netactview-helper").chmod(0o755)
     (appdir / ".app").write_text("netactview-qt\n", encoding="utf-8")
     (appdir / "VERSION").write_text(version + "\n", encoding="utf-8")
-    shutil.copy2(root / "data/netactview-qt.desktop", appdir / "netactview-qt.desktop")
+    desktop = (root / "data/netactview-qt.desktop").read_text(encoding="utf-8")
+    if desktop.count("[Desktop Entry]\n") != 1 or re.search(r"^X-AppImage-Version=", desktop, re.MULTILINE):
+        raise ValueError("Desktop entry must contain one [Desktop Entry] and no X-AppImage-Version")
+    desktop = desktop.replace("[Desktop Entry]\n", f"[Desktop Entry]\nX-AppImage-Version={version}\n", 1)
+    (appdir / "netactview-qt.desktop").write_text(desktop, encoding="utf-8")
     shutil.copy2(root / "legacy/data/netactview.png", appdir / "netactview-qt.png")
     shutil.copy2(root / "legacy/COPYING", appdir / "COPYING")
     translations = args.binary.resolve().parent / "locale"
