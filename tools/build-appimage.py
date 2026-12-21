@@ -98,7 +98,17 @@ def main():
             if path.name in libraries and libraries[path.name] != resolved:
                 raise RuntimeError(f"Conflicting library name {path.name}: {libraries[path.name]} and {resolved}")
             libraries[path.name] = resolved
+    # Mesa/EGL are host-provided on newer systems and may require Wayland
+    # symbols newer than the packaging baseline. Keep the host's Wayland ABI
+    # libraries paired with its host graphics stack.
+    system_wayland_libraries = {
+        "libwayland-client.so.0",
+        "libwayland-cursor.so.0",
+        "libwayland-egl.so.1",
+    }
     for name, source in libraries.items():
+        if name in system_wayland_libraries:
+            continue
         shutil.copy2(source, libdir / name)
     # These are loaded dynamically rather than through DT_NEEDED.
     for name in ("libnss_dns.so.2", "libnss_files.so.2"):

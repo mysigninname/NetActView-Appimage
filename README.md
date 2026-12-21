@@ -91,6 +91,8 @@ choose a different filename. Where FUSE
 is unavailable, start the image with `--appimage-extract-and-run`. The image
 has been smoke-tested on Ubuntu 22.04 and 24.04, not every distribution or
 architecture.
+The AppImage uses the host's Wayland client libraries so they stay ABI-compatible
+with the host's Mesa/EGL drivers.
 
 ## Optional privileged process details
 

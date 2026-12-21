@@ -45,7 +45,7 @@ struct {
 static __always_inline int record_udp(struct sk_buff *skb, int ipv6)
 {
     struct sock *sk = BPF_CORE_READ(skb, sk);
-    if (!sk || BPF_CORE_READ_BITFIELD_PROBED(sk, sk_protocol) != 17)
+    if (!sk || BPF_CORE_READ(sk, sk_protocol) != 17)
         return 0;
     const __u32 zero = 0;
     const __u32 *netns = bpf_map_lookup_elem(&capture_netns, &zero);
