@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Run only in a disposable container: this tests the real system install paths.
-if [ "$#" -ne 4 ]; then
-    echo "Usage: installer_test.sh HELPER POLICY DNS_HELPER DNS_POLICY" >&2
+if [ "$#" -lt 2 ] || [ $(( $# % 2 )) -ne 0 ]; then
+    echo "Usage: installer_test.sh HELPER POLICY [HELPER POLICY ...]" >&2
     exit 2
 fi
 

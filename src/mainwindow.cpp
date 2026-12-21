@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 #include <QColor>
 #include <QCloseEvent>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDebug>
 #include <QDir>
@@ -48,6 +49,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QtConcurrentRun>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -206,6 +208,26 @@ bool trustedFile(const QString &path, bool executable)
     }
     return true;
 }
+
+QString dnsAttributionKey(const QJsonObject &object)
+{
+    const QString transport = object.value(QStringLiteral("transport")).toString().toUpper();
+    const QString client = object.value(QStringLiteral("client")).toString();
+    const QString server = object.value(QStringLiteral("server")).toString();
+    const QString name = object.value(QStringLiteral("name")).toString().toCaseFolded();
+    const int port = object.value(QStringLiteral("serverPort")).toInt(-1);
+    const int clientPort = object.value(QStringLiteral("clientPort")).toInt(-1);
+    const int recordClass = object.value(QStringLiteral("class")).toInt(-1);
+    const int id = object.value(QStringLiteral("id")).toInt(-1);
+    const int type = object.value(QStringLiteral("type")).toInt(-1);
+    if (transport != QLatin1String("UDP") || client.isEmpty() || server.isEmpty() ||
+        name.isEmpty() || port != 53 || clientPort <= 0 || clientPort > 65535 ||
+        recordClass < 0 || recordClass > 65535 || id < 0 || id > 65535 || type < 0 || type > 65535)
+        return {};
+    return QStringList{transport, client, QString::number(clientPort), server, QString::number(port),
+                       QString::number(id), QString::number(type), QString::number(recordClass), name}
+        .join(QLatin1Char('|'));
+}
 }
 
 QString NetworkStatistics::update(quint64 received, quint64 sent, qint64 now)
@@ -233,10 +255,12 @@ MainWindow::MainWindow()
     : model(new QStandardItemModel(this)), proxy(new ConnectionFilter(this)),
       table(new QTableView(this)), filter(new QLineEdit(this)),
       status(new QLabel(this)), timer(new QTimer(this)), helperTimeout(new QTimer(this)),
-      helper(new QProcess(this)), dnsCapture(new QProcess(this)), tabs(new QTabWidget(this)),
+      helper(new QProcess(this)), dnsCapture(new QProcess(this)),
+      dnsAttributionProcess(new QProcess(this)), tabs(new QTabWidget(this)),
       dnsModel(new QStandardItemModel(this)), dnsProxy(new QSortFilterProxyModel(this)),
       dnsTable(new QTableView(this)), dnsFilter(new QLineEdit(this)),
       dnsInterface(new QComboBox(this)), dnsStart(new QPushButton(tr("Start capture"), this)),
+      dnsAttribution(new QCheckBox(tr("Use eBPF process attribution"), this)),
       dnsStatus(new QLabel(tr("Capture stopped. No DNS packets are recorded."), this)),
       theme(new ThemeManager(this)),
       helperAction(nullptr), dnsAction(nullptr), autoRefreshAction(nullptr),
@@ -314,6 +338,8 @@ MainWindow::MainWindow()
     dnsStart->setObjectName(QStringLiteral("dnsPeepStart"));
     dnsStart->setCheckable(true);
     dnsStart->setEnabled(false);
+    dnsAttribution->setObjectName(QStringLiteral("dnsPeepAttribution"));
+    dnsAttribution->setToolTip(tr("Requires a separate eBPF helper installation and administrator authorization."));
     dnsStatus->setObjectName(QStringLiteral("dnsPeepStatus"));
     dnsStatus->setWordWrap(true);
     auto *clearDns = new QPushButton(tr("Clear"), this);
@@ -327,6 +353,7 @@ MainWindow::MainWindow()
     dnsControlLayout->setContentsMargins(0, 0, 0, 0);
     dnsControlLayout->addWidget(dnsInterface);
     dnsControlLayout->addWidget(dnsStart);
+    dnsControlLayout->addWidget(dnsAttribution);
     dnsControlLayout->addWidget(clearDns);
     dnsControlLayout->addWidget(exportDns);
     dnsLayout->addWidget(dnsStatus);
@@ -339,17 +366,27 @@ MainWindow::MainWindow()
     connect(dnsInterface, &QComboBox::currentIndexChanged, this, &MainWindow::updateDnsControls);
     connect(dnsStart, &QPushButton::toggled, this, [this](bool enabled) {
         if (enabled) startDnsCapture(); else stopDnsCapture();
+        updateDnsControls();
     });
     connect(clearDns, &QPushButton::clicked, this, &MainWindow::clearDnsData);
     connect(exportDns, &QPushButton::clicked, this, &MainWindow::exportDnsData);
     dnsCaptureAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
                           trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false);
+    dnsAttributionAvailable =
+        trustedFile(QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_PATH), true) &&
+        trustedFile(QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH), false);
     connect(dnsCapture, &QProcess::stateChanged, this, [this] { updateDnsControls(); });
+    connect(dnsAttributionProcess, &QProcess::stateChanged, this, [this] { updateDnsControls(); });
+    dnsAttributionExpiryTimer.setInterval(1000);
+    connect(&dnsAttributionExpiryTimer, &QTimer::timeout,
+            this, &MainWindow::pruneDnsAttributionEvents);
     updateDnsControls();
     if (dnsInterface->count() <= 1)
         dnsStatus->setText(tr("No active network interfaces are available."));
     else if (!dnsCaptureAvailable)
         dnsStatus->setText(tr("Select an interface. Install the DNS capture helper from Edit before starting capture."));
+    if (!dnsAttributionAvailable)
+        dnsAttribution->setToolTip(tr("Install the optional DNS attribution helper from Edit first."));
     status->setWordWrap(true);
     statusBar()->addWidget(status, 1);
 
@@ -386,6 +423,9 @@ MainWindow::MainWindow()
     auto *installDnsAction = edit->addAction(tr("Install DNS capture helper..."));
     installDnsAction->setObjectName(QStringLiteral("installDnsCaptureHelper"));
     connect(installDnsAction, &QAction::triggered, this, &MainWindow::installDnsCapture);
+    auto *installDnsAttributionAction = edit->addAction(tr("Install DNS attribution helper..."));
+    installDnsAttributionAction->setObjectName(QStringLiteral("installDnsAttributionHelper"));
+    connect(installDnsAttributionAction, &QAction::triggered, this, &MainWindow::installDnsAttribution);
     dnsAction = edit->addAction(tr("Resolve host names"));
     dnsAction->setObjectName(QStringLiteral("resolveHostNames"));
     dnsAction->setCheckable(true);
@@ -453,7 +493,13 @@ MainWindow::MainWindow()
             tr("DNS History records plaintext UDP and TCP DNS traffic on port 53 on the "
                "selected interface. Select the loopback interface to see queries to a local "
                "DNS stub. Encrypted DNS traffic cannot be decoded by this feature.\n\n"
-               "Process attribution is not yet available; Process and PID are shown as Unknown. "
+               "Optional eBPF process attribution observes outgoing UDP port 53 packets across "
+               "interfaces in the local network namespace. It requires a separate installation and administrator "
+               "authorization. Its transient events are matched only against rows from the selected "
+               "interface. It only labels a row when a unique matching query is observed; otherwise "
+               "Process and PID remain Unknown. "
+               "TCP queries are not attributed. Kernel BTF and tracing support are required; "
+               "on containerized systems the PID may be from the host PID namespace. "
                "Even when attribution is available, a shared resolver such as systemd-resolved "
                "may appear instead of the original application. Short-lived sockets and encrypted "
                "DNS can also limit visibility. Uncertain results must not be guessed.\n\n"
@@ -481,21 +527,46 @@ MainWindow::MainWindow()
             helperFailed(helperWarning.isEmpty() ? tr("Authorization was cancelled or the helper stopped.") : helperWarning);
     });
     connect(dnsCapture, &QProcess::readyReadStandardOutput, this, &MainWindow::readDnsCapture);
+    connect(dnsAttributionProcess, &QProcess::readyReadStandardOutput,
+            this, &MainWindow::readDnsAttribution);
     connect(dnsCapture, &QProcess::readyReadStandardError, this, [this] {
         const QString message = QString::fromLocal8Bit(dnsCapture->readAllStandardError()).trimmed();
         if (!message.isEmpty())
             dnsStatus->setText(tr("DNS capture error: %1").arg(message.left(2048)));
     });
     connect(dnsCapture, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (dnsStart->isChecked() && error != QProcess::Crashed)
+        if (dnsStart->isChecked() && !stoppingDnsCapture && error != QProcess::Crashed)
             dnsCaptureFailed(tr("DNS capture error: %1").arg(dnsCapture->errorString()));
     });
     connect(dnsCapture, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             this, [this](int, QProcess::ExitStatus status) {
-        if (dnsStart->isChecked()) {
+        if (dnsStart->isChecked() && !stoppingDnsCapture) {
             dnsCaptureFailed(status == QProcess::NormalExit
                                  ? tr("Authorization was cancelled or capture stopped.")
                                  : tr("DNS capture stopped unexpectedly."));
+        }
+    });
+    connect(dnsAttributionProcess, &QProcess::readyReadStandardError, this, [this] {
+        const QString message = QString::fromLocal8Bit(dnsAttributionProcess->readAllStandardError()).trimmed();
+        if (!message.isEmpty()) {
+            dnsAttributionWarning = (dnsAttributionWarning + QLatin1Char('\n') + message).trimmed().right(4096);
+            if (dnsStart->isChecked())
+                dnsStatus->setText(tr("eBPF helper: %1").arg(message.left(1024)));
+        }
+    });
+    connect(dnsAttributionProcess, &QProcess::errorOccurred, this,
+            [this](QProcess::ProcessError error) {
+        if (dnsStart->isChecked() && !stoppingDnsCapture && error != QProcess::Crashed)
+            dnsAttributionFailed(tr("Could not start the eBPF helper: %1")
+                                     .arg(dnsAttributionProcess->errorString()));
+    });
+    connect(dnsAttributionProcess, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int, QProcess::ExitStatus) {
+        if (dnsStart->isChecked() && !stoppingDnsCapture && dnsAttribution->isChecked()) {
+            const QString message = dnsAttributionWarning.isEmpty()
+                                        ? tr("The eBPF helper stopped unexpectedly.")
+                                        : dnsAttributionWarning;
+            dnsAttributionFailed(message);
         }
     });
     auto *toolbar = addToolBar(tr("Actions"));
@@ -884,8 +955,11 @@ void MainWindow::startDnsCapture()
     }
     if (QMessageBox::question(this, tr("Start DNS History"),
             tr("DNS History will inspect plaintext UDP and TCP port 53 traffic on %1. "
-               "Names and answers may reveal browsing activity. Capture is local only, "
-               "in memory, and encrypted DNS cannot be decrypted.\n\nContinue?")
+               "Names and answers may reveal browsing activity. Capture is local and in memory. "
+               "If enabled, the separately authorized eBPF helper also observes outgoing UDP "
+               "port 53 packets across interfaces in the local network namespace. Unmatched "
+               "observations are not saved. "
+               "Encrypted DNS cannot be decrypted.\n\nContinue?")
                 .arg(dnsInterface->currentText())) != QMessageBox::Yes) {
         const QSignalBlocker blocker(dnsStart);
         dnsStart->setChecked(false);
@@ -903,15 +977,59 @@ void MainWindow::startDnsCapture()
     }
     dnsReady = false;
     dnsOutput.clear();
-    dnsStatus->setText(tr("Waiting for administrator authorization..."));
+    dnsCaptureLaunched = false;
+    dnsAttributionReady = false;
+    dnsAttributionOutput.clear();
+    dnsAttributionEvents.clear();
+    if (dnsAttribution->isChecked()) {
+        dnsAttributionExpiryTimer.start();
+        const QString attributionPath = QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_PATH);
+        dnsAttributionWarning.clear();
+        const QString attributionPolicy = QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH);
+        if (!trustedFile(attributionPath, true) || !trustedFile(attributionPolicy, false)) {
+            dnsAttributionFailed(tr("The optional eBPF helper or policy is missing or untrusted."));
+            launchDnsCapture();
+            return;
+        }
+    }
+    launchDnsCapture();
+}
+
+void MainWindow::startDnsAttribution()
+{
+    if (!dnsStart->isChecked() || !dnsReady || !dnsAttribution->isChecked() ||
+        dnsAttributionReady || dnsAttributionProcess->state() != QProcess::NotRunning)
+        return;
+    const QString attributionPath = QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_PATH);
+    dnsStatus->setText(tr("DNS capture is active. Waiting for separate eBPF authorization..."));
+    dnsAttributionProcess->start(QStringLiteral("/usr/bin/pkexec"),
+                                 {attributionPath, QStringLiteral("--trace")});
+}
+
+void MainWindow::launchDnsCapture()
+{
+    if (!dnsStart->isChecked() || dnsCaptureLaunched)
+        return;
+    const QString capturePath = QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH);
+    dnsCaptureLaunched = true;
+    dnsStatus->setText(dnsAttribution->isChecked() && !dnsAttributionReady
+                           ? tr("Starting DNS capture; process attribution is Unknown.")
+                           : tr("Waiting for administrator authorization..."));
     dnsCapture->start(QStringLiteral("/usr/bin/pkexec"),
                       {capturePath, QStringLiteral("--capture"), dnsInterface->currentData().toString()});
 }
 
 void MainWindow::stopDnsCapture()
 {
+    stoppingDnsCapture = true;
     dnsReady = false;
+    dnsCaptureLaunched = false;
+    dnsAttributionReady = false;
     dnsOutput.clear();
+    dnsAttributionOutput.clear();
+    dnsAttributionExpiryTimer.stop();
+    dnsAttributionEvents.clear();
+    stopDnsAttribution();
     if (dnsCapture->state() != QProcess::NotRunning) {
         dnsCapture->closeWriteChannel();
         if (!dnsCapture->waitForFinished(500)) {
@@ -920,15 +1038,45 @@ void MainWindow::stopDnsCapture()
         }
     }
     dnsStatus->setText(tr("Capture stopped. No DNS packets are recorded."));
+    stoppingDnsCapture = false;
     updateDnsControls();
 }
 
 void MainWindow::updateDnsControls()
 {
-    const bool running = dnsCapture->state() != QProcess::NotRunning;
+    const bool running = dnsStart->isChecked() ||
+                         dnsCapture->state() != QProcess::NotRunning ||
+                         dnsAttributionProcess->state() != QProcess::NotRunning;
     dnsInterface->setEnabled(dnsInterface->count() > 1 && !running);
     dnsStart->setEnabled(running ||
                          (dnsCaptureAvailable && !dnsInterface->currentData().toString().isEmpty()));
+    dnsAttribution->setEnabled(!running && dnsAttributionAvailable);
+}
+
+void MainWindow::stopDnsAttribution()
+{
+    dnsAttributionReady = false;
+    if (dnsAttributionProcess->state() != QProcess::NotRunning) {
+        dnsAttributionProcess->closeWriteChannel();
+        if (!dnsAttributionProcess->waitForFinished(500)) {
+            dnsAttributionProcess->kill();
+            dnsAttributionProcess->waitForFinished(1000);
+        }
+    }
+}
+
+void MainWindow::dnsAttributionFailed(const QString &message)
+{
+    qWarning().noquote() << tr("DNS process attribution unavailable: %1").arg(message);
+    {
+        const QSignalBlocker blocker(dnsAttribution);
+        dnsAttribution->setChecked(false);
+    }
+    dnsAttributionExpiryTimer.stop();
+    dnsAttributionEvents.clear();
+    stopDnsAttribution();
+    dnsStatus->setText(tr("DNS capture continues; process attribution is Unknown: %1")
+                           .arg(message.left(1024)));
 }
 
 void MainWindow::dnsCaptureFailed(const QString &message)
@@ -998,6 +1146,68 @@ void MainWindow::installDnsCapture()
     process->start(QStringLiteral("/usr/bin/pkexec"), {stagedInstaller, QStringLiteral("--install")});
 }
 
+void MainWindow::installDnsAttribution()
+{
+    const QByteArray sharunDir = qgetenv("SHARUN_DIR");
+    const QString installer = QDir(QString::fromLocal8Bit(sharunDir))
+                                  .filePath(QStringLiteral("shared/libexec/netactview-dns-attribution"));
+    if (sharunDir.isEmpty() || !QFileInfo(installer).isExecutable()) {
+        QMessageBox::warning(this, tr("DNS attribution installation unavailable"),
+                             tr("The bundled eBPF helper installer is only available in the AppImage."));
+        return;
+    }
+    if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
+        QMessageBox::warning(this, tr("DNS attribution installation unavailable"),
+                             tr("A trusted /usr/bin/pkexec is required. Install your distribution's polkit package."));
+        return;
+    }
+    if (QMessageBox::question(this, tr("Install DNS attribution helper"),
+            tr("Install the optional eBPF helper as root in %1 and its separate polkit policy in %2?\n\n"
+               "When enabled, it observes outgoing UDP port 53 packets across interfaces in the local "
+               "network namespace. DNS History displays packets from only the selected interface. "
+               "Events are transient and "
+               "used only for matching. Administrator authentication is required. Only proceed if "
+               "you trust this AppImage.")
+                .arg(QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_PATH),
+                     QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH)))
+        != QMessageBox::Yes)
+        return;
+    auto directory = std::make_shared<QTemporaryDir>(QStringLiteral("/tmp/netactview-dns-attribution-installer-XXXXXX"));
+    QString stageError;
+    const QString stagedInstaller = stageInstaller(installer, *directory, stageError,
+                                                   QStringLiteral("netactview-dns-attribution"));
+    if (stagedInstaller.isEmpty()) {
+        QMessageBox::warning(this, tr("DNS attribution installation failed"),
+                             tr("Could not prepare the installer: %1").arg(stageError));
+        return;
+    }
+    auto *process = new QProcess(this);
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, process, directory](int code, QProcess::ExitStatus status) {
+        const QString error = QString::fromLocal8Bit(process->readAllStandardError()).trimmed().left(4096);
+        if (status == QProcess::NormalExit && code == 0 &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_PATH), true) &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH), false)) {
+            dnsAttributionAvailable = true;
+            updateDnsControls();
+            dnsStatus->setText(tr("Optional eBPF attribution helper installed."));
+            QMessageBox::information(this, tr("DNS attribution helper installed"),
+                                     tr("Installation complete. Enable eBPF process attribution before starting DNS History."));
+        } else {
+            QMessageBox::warning(this, tr("DNS attribution installation failed"),
+                                 error.isEmpty() ? tr("Installation was cancelled or failed.") : error);
+        }
+        process->deleteLater();
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            QMessageBox::warning(this, tr("DNS attribution installation failed"), process->errorString());
+            process->deleteLater();
+        }
+    });
+    process->start(QStringLiteral("/usr/bin/pkexec"), {stagedInstaller, QStringLiteral("--install")});
+}
+
 void MainWindow::readDnsCapture()
 {
     if (!dnsStart->isChecked()) {
@@ -1022,8 +1232,12 @@ void MainWindow::readDnsCapture()
         const QJsonObject object = document.object();
         if (object.value("ready").toBool()) {
             dnsReady = true;
-            dnsStatus->setText(tr("Capturing plaintext DNS traffic on %1.")
-                                   .arg(dnsInterface->currentText()));
+            dnsStatus->setText(dnsAttributionReady
+                                   ? tr("Capturing DNS traffic on %1 with optional process attribution.")
+                                         .arg(dnsInterface->currentText())
+                                   : tr("Capturing plaintext DNS traffic on %1.")
+                                         .arg(dnsInterface->currentText()));
+            startDnsAttribution();
             continue;
         }
         if (object.contains("dropped")) {
@@ -1052,8 +1266,15 @@ void MainWindow::readDnsCapture()
         case 2: typeName = QStringLiteral("NS"); break;
         default: typeName = QString::number(type); break;
         }
+        auto *timeItem = new QStandardItem(QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+        const QString key = dnsAttributionKey(object);
+        bool timestampOk = false;
+        const quint64 timestampNs = object.value("queryTimestampNs").toString().toULongLong(&timestampOk);
+        timeItem->setData(key, Qt::UserRole);
+        if (timestampOk)
+            timeItem->setData(QVariant::fromValue<qulonglong>(timestampNs), Qt::UserRole + 1);
         dnsModel->appendRow({
-            new QStandardItem(QDateTime::currentDateTime().toString(Qt::ISODateWithMs)),
+            timeItem,
             new QStandardItem(object.value("transport").toString()),
             new QStandardItem(object.value("client").toString()),
             new QStandardItem(object.value("server").toString()),
@@ -1063,6 +1284,131 @@ void MainWindow::readDnsCapture()
             new QStandardItem(tr("Unknown")),
             new QStandardItem(tr("Unknown"))
         });
+        if (!key.isEmpty() && timestampOk)
+            attributeDnsRows(key);
+    }
+}
+
+void MainWindow::readDnsAttribution()
+{
+    if (!dnsStart->isChecked() || !dnsAttribution->isChecked()) {
+        dnsAttributionProcess->readAllStandardOutput();
+        return;
+    }
+    dnsAttributionOutput += dnsAttributionProcess->readAllStandardOutput();
+    if (dnsAttributionOutput.size() > 1024 * 1024) {
+        dnsAttributionFailed(tr("The eBPF helper returned too much data."));
+        return;
+    }
+    qsizetype newline;
+    while ((newline = dnsAttributionOutput.indexOf('\n')) >= 0) {
+        const QByteArray line = dnsAttributionOutput.left(newline);
+        dnsAttributionOutput.remove(0, newline + 1);
+        QJsonParseError error{};
+        const QJsonDocument document = QJsonDocument::fromJson(line, &error);
+        if (error.error != QJsonParseError::NoError || !document.isObject()) {
+            dnsAttributionFailed(tr("The eBPF helper returned invalid data."));
+            return;
+        }
+        const QJsonObject object = document.object();
+        if (object.value("ready").toBool()) {
+            dnsAttributionReady = true;
+            dnsStatus->setText(tr("DNS capture and optional eBPF process attribution are active."));
+            continue;
+        }
+        if (!dnsAttributionReady || !object.value("attribution").toBool())
+            continue;
+        bool timestampOk = false;
+        const quint64 timestampNs =
+            object.value("timestampNs").toString().toULongLong(&timestampOk);
+        bool pidOk = false;
+        const quint64 pid = object.value("pid").toString().toULongLong(&pidOk);
+        const QString process = object.value("process").toString();
+        const QString key = dnsAttributionKey(object);
+        if (!timestampOk || !pidOk || pid == 0 || process.isEmpty() || key.isEmpty()) {
+            dnsAttributionFailed(tr("The eBPF helper returned incomplete attribution metadata."));
+            return;
+        }
+        pruneDnsAttributionEvents();
+        auto &candidates = dnsAttributionEvents[key];
+        const DnsAttributionCandidate candidate{
+            QString::number(pid), process, timestampNs, historyClock.elapsed()};
+        if (std::none_of(candidates.cbegin(), candidates.cend(), [&candidate](const auto &entry) {
+                return entry.pid == candidate.pid && entry.process == candidate.process &&
+                       entry.timestampNs == candidate.timestampNs;
+            })) {
+            if (candidates.size() >= 16 || dnsAttributionEvents.size() > 4096) {
+                dnsAttributionFailed(tr("Too many eBPF events to match reliably."));
+                return;
+            }
+            candidates.append(candidate);
+        }
+        attributeDnsRows(key);
+    }
+}
+
+void MainWindow::pruneDnsAttributionEvents()
+{
+    const qint64 now = historyClock.elapsed();
+    for (auto it = dnsAttributionEvents.begin(); it != dnsAttributionEvents.end();) {
+        auto &events = it.value();
+        events.erase(std::remove_if(events.begin(), events.end(), [now](const auto &entry) {
+            return now - entry.receivedAtMs > 5000;
+        }), events.end());
+        if (events.isEmpty())
+            it = dnsAttributionEvents.erase(it);
+        else
+            ++it;
+    }
+}
+
+void MainWindow::attributeDnsRows(const QString &key)
+{
+    const auto found = dnsAttributionEvents.constFind(key);
+    if (found == dnsAttributionEvents.cend())
+        return;
+    constexpr quint64 maxDifferenceNs = 100'000'000ULL;
+    for (int row = 0; row < dnsModel->rowCount(); ++row) {
+        const auto *timeItem = dnsModel->item(row, 0);
+        if (!timeItem || timeItem->data(Qt::UserRole).toString() != key)
+            continue;
+        bool timestampOk = false;
+        const quint64 queryTimestampNs =
+            timeItem->data(Qt::UserRole + 1).toULongLong(&timestampOk);
+        if (!timestampOk)
+            continue;
+        QSet<QString> matched;
+        int matchingRows = 0;
+        DnsAttributionCandidate attribution;
+        for (const DnsAttributionCandidate &candidate : *found) {
+            if (candidate.timestampNs <= queryTimestampNs &&
+                queryTimestampNs - candidate.timestampNs <= maxDifferenceNs) {
+                matched.insert(candidate.pid + QLatin1Char('|') + candidate.process);
+                attribution = candidate;
+            }
+        }
+        for (int otherRow = 0; otherRow < dnsModel->rowCount(); ++otherRow) {
+            if (otherRow == row)
+                continue;
+            const auto *otherTime = dnsModel->item(otherRow, 0);
+            if (!otherTime || otherTime->data(Qt::UserRole).toString() != key)
+                continue;
+            bool otherTimestampOk = false;
+            const quint64 otherTimestamp =
+                otherTime->data(Qt::UserRole + 1).toULongLong(&otherTimestampOk);
+            const quint64 difference = otherTimestamp > queryTimestampNs
+                                           ? otherTimestamp - queryTimestampNs
+                                           : queryTimestampNs - otherTimestamp;
+            if (otherTimestampOk && difference <= maxDifferenceNs)
+                ++matchingRows;
+        }
+        if (matched.size() == 1 && matchingRows == 0) {
+            dnsModel->item(row, 7)->setText(attribution.process);
+            dnsModel->item(row, 8)->setText(attribution.pid);
+        } else if (matched.size() > 1 || matchingRows > 0) {
+            dnsModel->item(row, 7)->setText(tr("Unknown"));
+            dnsModel->item(row, 8)->setText(tr("Unknown"));
+        }
     }
 }
 
@@ -1074,6 +1420,7 @@ void MainWindow::updateDnsFilter()
 void MainWindow::clearDnsData()
 {
     dnsModel->removeRows(0, dnsModel->rowCount());
+    dnsAttributionEvents.clear();
 }
 
 void MainWindow::exportDnsData()

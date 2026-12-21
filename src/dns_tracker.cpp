@@ -65,11 +65,26 @@ std::vector<Event> Tracker::ingest(const Message &message, const std::string &tr
         if (found != pending.end()) {
             found->second.timestamp = now;
         } else if (pending.size() < 4096) {
-            pending.emplace(id, Pending{Event{transport, client.address, server.address,
-                                               message.name, {}, message.type, false}, now});
+            Event event{transport, client.address, server.address, message.name};
+            event.id = message.id;
+            event.clientPort = client.port;
+            event.serverPort = server.port;
+            event.recordClass = message.recordClass;
+            event.queryTimestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now.time_since_epoch()).count();
+            event.type = message.type;
+            pending.emplace(id, Pending{std::move(event), now});
         } else {
-            events.push_back(Event{transport, client.address, server.address, message.name,
-                                   "Query not tracked: pending limit reached", message.type, false});
+            Event event{transport, client.address, server.address, message.name,
+                        "Query not tracked: pending limit reached"};
+            event.id = message.id;
+            event.clientPort = client.port;
+            event.serverPort = server.port;
+            event.recordClass = message.recordClass;
+            event.queryTimestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now.time_since_epoch()).count();
+            event.type = message.type;
+            events.push_back(std::move(event));
         }
         return events;
     }

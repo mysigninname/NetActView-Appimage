@@ -34,6 +34,7 @@ trap cleanup EXIT
     fi
     grep -Fxq "X-AppImage-Version=$version" squashfs-root/netactview-qt.desktop
     [[ $(grep -c '^X-AppImage-Version=' squashfs-root/netactview-qt.desktop) -eq 1 ]]
+    [[ -x squashfs-root/shared/libexec/netactview-dns-attribution ]]
 )
 
 xvfb-run -a bash -c '

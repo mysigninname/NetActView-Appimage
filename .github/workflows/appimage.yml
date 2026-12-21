@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   appimage:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -18,7 +18,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake g++ gcc make pkg-config libglib2.0-dev libgtop2-dev libgl1-mesa-dev \
-            qt6-base-dev qt6-wayland gettext python3-pyelftools pax-utils squashfs-tools curl dbus
+            qt6-base-dev qt6-wayland gettext python3 python3-pyelftools pax-utils squashfs-tools curl dbus \
+            clang libbpf-dev libelf-dev zlib1g-dev
       - name: Build and test source
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -41,6 +42,7 @@ jobs:
           version=$(cat build/version.txt)
           python3 tools/build-appimage.py --binary build/netactview-qt --helper build/netactview-helper \
             --dns-capture build/netactview-dns-capture \
+            --dns-attribution build/netactview-dns-attribution \
             --sharun packaging-tools/sharun --runtime packaging-tools/uruntime \
             --work-dir appimage-work
           echo "filename=NetactView-${version}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
@@ -49,7 +51,8 @@ jobs:
         run: |
           docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/tests/installer_test.sh:/test.sh:ro" \
             ubuntu:22.04 bash /test.sh /build/netactview-helper /build/org.netactview.inspect.policy \
-              /build/netactview-dns-capture /build/org.netactview.dns-capture.policy
+              /build/netactview-dns-capture /build/org.netactview.dns-capture.policy \
+              /build/netactview-dns-attribution /build/org.netactview.dns-attribution.policy
       - name: Test without host Qt in a clean Ubuntu container
         env:
           IMAGE_NAME: ${{ steps.appimage.outputs.filename }}

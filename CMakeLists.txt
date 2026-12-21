@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.2.1 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.2.2 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -8,6 +8,9 @@ pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(GTOP REQUIRED IMPORTED_TARGET libgtop-2.0)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Concurrent Network DBus)
 find_program(MSGFMT_EXECUTABLE msgfmt REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_program(CLANG_EXECUTABLE clang REQUIRED)
+pkg_check_modules(LIBBPF REQUIRED libbpf>=1.0 libelf)
 
 set(TRANSLATION_FILES)
 foreach(language et it pt ro ru)
@@ -24,10 +27,13 @@ add_custom_target(translations ALL DEPENDS ${TRANSLATION_FILES})
 option(NETACTVIEW_INSTALL_HELPER "Install privileged helpers and polkit policies" OFF)
 set(NETACTVIEW_HELPER_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-helper")
 set(NETACTVIEW_DNS_CAPTURE_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-capture")
+set(NETACTVIEW_DNS_ATTRIBUTION_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-attribution")
 set(NETACTVIEW_POLKIT_ACTIONS_DIR "/usr/share/polkit-1/actions" CACHE PATH "System polkit action directory")
 set(NETACTVIEW_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.inspect.policy")
 set(NETACTVIEW_DNS_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-capture.policy")
-foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH NETACTVIEW_DNS_CAPTURE_PATH NETACTVIEW_DNS_POLICY_PATH)
+set(NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-attribution.policy")
+foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH NETACTVIEW_DNS_CAPTURE_PATH NETACTVIEW_DNS_POLICY_PATH
+             NETACTVIEW_DNS_ATTRIBUTION_PATH NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH)
     if(NOT "${${path}}" MATCHES "^/[a-zA-Z0-9_./-]+$" OR "${${path}}" MATCHES "(^|/)\\.\\.(/|$)")
         message(FATAL_ERROR "Unsafe installation path: ${${path}}")
     endif()
@@ -38,6 +44,9 @@ file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy" NETACTVIEW
 configure_file(helper/policy.h.in policy.h @ONLY)
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-capture.policy" NETACTVIEW_DNS_POLICY_XML)
 configure_file(helper/dns_policy.h.in dns_policy.h @ONLY)
+configure_file(data/org.netactview.dns-attribution.policy.in org.netactview.dns-attribution.policy @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-attribution.policy" NETACTVIEW_DNS_ATTRIBUTION_POLICY_XML)
+configure_file(helper/dns_attribution_policy.h.in dns_attribution_policy.h @ONLY)
 
 add_library(netactview_backend STATIC
     legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
@@ -52,6 +61,8 @@ target_compile_definitions(netactview-qt PRIVATE
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
     NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
     NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
+    NETACTVIEW_DNS_ATTRIBUTION_PATH="${NETACTVIEW_DNS_ATTRIBUTION_PATH}"
+    NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH="${NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH}"
     NETACTVIEW_VERSION="${PROJECT_VERSION}"
     NETACTVIEW_LOCALE_DIR="${CMAKE_INSTALL_FULL_DATADIR}/locale")
 add_dependencies(netactview-qt translations)
@@ -76,12 +87,42 @@ target_compile_definitions(netactview-dns-capture PRIVATE
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}")
 target_compile_options(netactview-dns-capture PRIVATE -fstack-protector-strong)
 target_link_options(netactview-dns-capture PRIVATE -static-pie -Wl,-z,noexecstack)
+
+set(DNS_BPF_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/dns_attribution.bpf.o")
+set(DNS_BPF_HEADER "${CMAKE_CURRENT_BINARY_DIR}/dns_attribution_blob.h")
+add_custom_command(OUTPUT "${DNS_BPF_OBJECT}"
+    COMMAND "${CLANG_EXECUTABLE}" -O2 -g -target bpf "-I/usr/include/${CMAKE_LIBRARY_ARCHITECTURE}" -c
+            "${CMAKE_CURRENT_SOURCE_DIR}/helper/dns_attribution.bpf.c" -o "${DNS_BPF_OBJECT}"
+    DEPENDS helper/dns_attribution.bpf.c
+    VERBATIM)
+add_custom_command(OUTPUT "${DNS_BPF_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-bpf.py"
+            "${DNS_BPF_OBJECT}" "${DNS_BPF_HEADER}"
+    DEPENDS "${DNS_BPF_OBJECT}" tools/embed-bpf.py
+    VERBATIM)
+add_executable(netactview-dns-attribution helper/dns_attribution.cpp helper/install.cpp
+    src/dns_message.cpp src/dns_packet.cpp "${DNS_BPF_HEADER}")
+target_compile_features(netactview-dns-attribution PRIVATE cxx_std_17)
+target_include_directories(netactview-dns-attribution PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(netactview-dns-attribution PRIVATE
+    DNS_ATTRIBUTION_BUILD=1
+    NETACTVIEW_HELPER_PATH="${NETACTVIEW_DNS_ATTRIBUTION_PATH}"
+    NETACTVIEW_POLICY_PATH="${NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH}")
+target_include_directories(netactview-dns-attribution PRIVATE ${LIBBPF_INCLUDE_DIRS})
+target_link_directories(netactview-dns-attribution PRIVATE ${LIBBPF_STATIC_LIBRARY_DIRS})
+target_compile_options(netactview-dns-attribution PRIVATE ${LIBBPF_CFLAGS_OTHER})
+target_compile_options(netactview-dns-attribution PRIVATE -fstack-protector-strong)
+target_link_options(netactview-dns-attribution PRIVATE -static-pie -Wl,-z,noexecstack)
+target_link_libraries(netactview-dns-attribution PRIVATE ${LIBBPF_STATIC_LIBRARIES})
 if(NETACTVIEW_INSTALL_HELPER)
     install(TARGETS netactview-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
     install(TARGETS netactview-dns-capture RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(TARGETS netactview-dns-attribution RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy"
             DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-capture.policy"
+            DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-attribution.policy"
             DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
 endif()
 
@@ -122,7 +163,9 @@ if(BUILD_TESTING)
         NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
         NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
         NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
-        NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}")
+        NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
+        NETACTVIEW_DNS_ATTRIBUTION_PATH="${NETACTVIEW_DNS_ATTRIBUTION_PATH}"
+        NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH="${NETACTVIEW_DNS_ATTRIBUTION_POLICY_PATH}")
     target_include_directories(qt-ui-test PRIVATE src)
     target_link_libraries(qt-ui-test PRIVATE netactview_backend Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test Qt6::DBus)
     find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
@@ -138,5 +181,9 @@ if(BUILD_TESTING)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py $<TARGET_FILE:netactview-helper>)
         add_test(NAME dns-capture
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_capture_test.py $<TARGET_FILE:netactview-dns-capture>)
+        add_test(NAME dns-attribution-live
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_attribution_live_test.py
+                         $<TARGET_FILE:netactview-dns-attribution>)
+        set_tests_properties(dns-attribution-live PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()

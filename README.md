@@ -37,10 +37,18 @@ of the legacy application.
 
 Install a C/C++ compiler, CMake, make, pkg-config, gettext, Qt 6 Widgets,
 Network, Concurrent and Test development packages, GLib and libgtop
-development packages, and the Qt 6 Wayland runtime plugin. On Ubuntu:
+development packages, and the Qt 6 Wayland runtime plugin. On Ubuntu 24.04:
 
 ```sh
 sudo apt install build-essential cmake pkg-config gettext qt6-base-dev qt6-wayland libglib2.0-dev libgtop2-dev libgl1-mesa-dev
+```
+
+The optional DNS attribution helper also requires `clang`, `python3`,
+`libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile its embedded eBPF
+program and static helper:
+
+```sh
+sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -48,7 +56,9 @@ make -C tests check
 ./build/netactview-qt
 ```
 
-The tests use `/proc` and live local sockets and do not require root.
+The default tests use `/proc` and live local sockets and do not require root.
+The live eBPF attribution test is opt-in and requires root plus kernel tracing
+support: run `NETACTVIEW_TEST_BPF=1 ctest --test-dir build --output-on-failure`.
 
 ## AppImage
 
@@ -71,6 +81,7 @@ and Qt 6 platform plugins, then supply the verified executables to the packer:
 ```sh
 python3 tools/build-appimage.py --binary build/netactview-qt \
   --helper build/netactview-helper --dns-capture build/netactview-dns-capture \
+  --dns-attribution build/netactview-dns-attribution \
   --sharun /path/to/sharun-x86_64 --runtime /path/to/uruntime-appimage-squashfs-lite-x86_64 \
   --work-dir appimage-work
 ```
@@ -100,11 +111,23 @@ DNS capture helper...** to install it in `/usr/local/libexec` and add a
 separate polkit action. Opening the **DNS History** tab and starting capture is
 always opt-in, and each capture run requests administrator authorization.
 Only the selected interface is captured; the helper permanently drops root,
-groups and capabilities before processing packets.
-Select the loopback interface to observe queries to a local DNS stub. Process
-attribution and the optional eBPF helper are not yet implemented; Process and
-PID are shown as Unknown. Shared resolvers can obscure the original application,
-and short-lived sockets and encrypted DNS limit visibility.
+groups and capabilities before processing packets. Select the loopback
+interface to observe queries to a local DNS stub.
+
+Process and PID are **Unknown** unless you separately install the optional
+eBPF helper using **Edit > Install DNS attribution helper...**, then enable
+**Use eBPF process attribution** before starting capture. If upgrading from
+v0.2.1 or earlier, reinstall the DNS capture helper from the new AppImage so it
+provides the source port needed for matching. Enabling attribution requests
+a second administrator authorization. While active, eBPF observes outgoing UDP
+port 53 packets across interfaces in the local network namespace; DNS History
+only displays packets from the selected interface. Transient events are matched
+in memory by both endpoints, DNS question and timing. Attribution requires
+kernel BTF (`/sys/kernel/btf/vmlinux`) and BPF tracing attachment support; the
+old syscall tracefs paths are not used. TCP and unmatched queries show **Unknown**.
+In PID namespaces, a reported PID may use the host PID namespace. A
+shared resolver such as systemd-resolved can appear instead of the original
+application, and encrypted DNS is not visible.
 
 For native builds, the helper can instead be installed with CMake. Configure
 the final prefix before building and install as root:

@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QMainWindow>
 #include <QProcess>
+#include <QTimer>
 #include <QStringList>
 #include <QVector>
 
@@ -23,6 +24,7 @@ class QAction;
 class QComboBox;
 class QTabWidget;
 class QPushButton;
+class QCheckBox;
 class QCloseEvent;
 class ThemeManager;
 
@@ -58,6 +60,13 @@ struct TrackedConnection {
     qint64 closedAt = -1;
 };
 
+struct DnsAttributionCandidate {
+    QString pid;
+    QString process;
+    quint64 timestampNs = 0;
+    qint64 receivedAtMs = 0;
+};
+
 class MainWindow : public QMainWindow
 {
 public:
@@ -85,14 +94,22 @@ private:
     void contextMenu(const QPoint &position);
     void updateFilter();
     void startDnsCapture();
+    void startDnsAttribution();
+    void launchDnsCapture();
     void stopDnsCapture();
     void installDnsCapture();
+    void installDnsAttribution();
     void readDnsCapture();
+    void readDnsAttribution();
     void dnsCaptureFailed(const QString &message);
+    void dnsAttributionFailed(const QString &message);
     void exportDnsData();
     void clearDnsData();
     void updateDnsFilter();
     void updateDnsControls();
+    void attributeDnsRows(const QString &key);
+    void pruneDnsAttributionEvents();
+    void stopDnsAttribution();
 
     QStandardItemModel *model;
     QSortFilterProxyModel *proxy;
@@ -105,6 +122,8 @@ private:
     ConnectionSnapshot lastSnapshot;
     QProcess *helper;
     QProcess *dnsCapture;
+    QProcess *dnsAttributionProcess;
+    QTimer dnsAttributionExpiryTimer;
     QTabWidget *tabs;
     QStandardItemModel *dnsModel;
     QSortFilterProxyModel *dnsProxy;
@@ -112,6 +131,7 @@ private:
     QLineEdit *dnsFilter;
     QComboBox *dnsInterface;
     QPushButton *dnsStart;
+    QCheckBox *dnsAttribution;
     QLabel *dnsStatus;
     ThemeManager *theme;
     QAction *helperAction;
@@ -138,8 +158,15 @@ private:
     bool helperPending = false;
     bool dnsReady = false;
     bool dnsCaptureAvailable = false;
+    bool dnsAttributionAvailable = false;
+    bool dnsAttributionReady = false;
+    bool dnsCaptureLaunched = false;
+    bool stoppingDnsCapture = false;
     QByteArray dnsOutput;
+    QByteArray dnsAttributionOutput;
+    QHash<QString, QVector<DnsAttributionCandidate>> dnsAttributionEvents;
     QString helperWarning;
+    QString dnsAttributionWarning;
     QHash<QString, QString> hostnames;
     QHash<QString, int> hostnameRequests;
     int hostnameFailures = 0;

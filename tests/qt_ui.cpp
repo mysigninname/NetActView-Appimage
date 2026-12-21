@@ -19,6 +19,7 @@
 #include <QTableView>
 #include <QTabWidget>
 #include <QPushButton>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
 #include <QNetworkInterface>
@@ -68,10 +69,11 @@ private slots:
         auto *filter = window.findChild<QLineEdit *>(QStringLiteral("dnsPeepFilter"));
         auto *interface = window.findChild<QComboBox *>(QStringLiteral("dnsPeepInterface"));
         auto *start = window.findChild<QPushButton *>(QStringLiteral("dnsPeepStart"));
+        auto *attribution = window.findChild<QCheckBox *>(QStringLiteral("dnsPeepAttribution"));
         auto *clear = window.findChild<QPushButton *>(QStringLiteral("dnsPeepClear"));
         auto *exportButton = window.findChild<QPushButton *>(QStringLiteral("dnsPeepExport"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("dnsPeepStatus"));
-        QVERIFY(tabs && table && filter && interface && start && clear && exportButton && status);
+        QVERIFY(tabs && table && filter && interface && start && attribution && clear && exportButton && status);
         QVERIFY(tabs->count() >= 2);
         QCOMPARE(tabs->tabText(tabs->count() - 1), QStringLiteral("DNS History"));
         QVERIFY(table->isSortingEnabled());
@@ -111,7 +113,7 @@ private slots:
             if (!dialog)
                 return;
             seen = dialog->text().contains(QStringLiteral("systemd-resolved")) &&
-                   dialog->text().contains(QStringLiteral("not yet available")) &&
+                   dialog->text().contains(QStringLiteral("TCP queries are not attributed")) &&
                    dialog->text().contains(QStringLiteral("Unknown"));
             dialog->accept();
         });

@@ -68,6 +68,11 @@ bool sendEvents(const std::vector<dns::Event> &events)
         const std::string line = "{\"transport\":" + jsonString(event.transport) +
             ",\"client\":" + jsonString(event.client) + ",\"server\":" + jsonString(event.server) +
             ",\"name\":" + jsonString(event.name) + ",\"type\":" + std::to_string(event.type) +
+            ",\"id\":" + std::to_string(event.id) + ",\"clientPort\":" +
+            std::to_string(event.clientPort) + ",\"class\":" +
+            std::to_string(event.recordClass) + ",\"serverPort\":" +
+            std::to_string(event.serverPort) + ",\"queryTimestampNs\":" +
+            jsonString(std::to_string(event.queryTimestampNs)) +
             ",\"result\":" + jsonString(event.result) + ",\"timedOut\":" +
             (event.timedOut ? "true" : "false") + "}";
         if (!sendLine(line)) return false;

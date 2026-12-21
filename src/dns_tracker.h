@@ -14,6 +14,8 @@ struct Endpoint {
 };
 struct Event {
     std::string transport, client, server, name, result;
+    uint16_t id = 0, clientPort = 0, serverPort = 0, recordClass = 0;
+    uint64_t queryTimestampNs = 0;
     uint16_t type = 0;
     bool timedOut = false;
 };
