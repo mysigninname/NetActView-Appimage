@@ -284,8 +284,6 @@ MainWindow::MainWindow()
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->horizontalHeader()->setStretchLastSection(true);
     table->horizontalHeader()->setSectionsMovable(true);
-    table->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(table, &QTableView::customContextMenuRequested, this, &MainWindow::contextMenu);
     table->setColumnHidden(9, true);
     filter->setPlaceholderText(tr("Filter (terms, OR, ! and parentheses)"));
     filter->setObjectName(QStringLiteral("filter"));
@@ -322,6 +320,11 @@ MainWindow::MainWindow()
     dnsTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     dnsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     dnsTable->horizontalHeader()->setStretchLastSection(true);
+    for (auto *view : {table, dnsTable}) {
+        view->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(view, &QTableView::customContextMenuRequested, this,
+                [this, view](const QPoint &position) { contextMenu(view, position); });
+    }
     dnsFilter->setObjectName(QStringLiteral("dnsPeepFilter"));
     dnsFilter->setPlaceholderText(tr("Search DNS names, addresses or answers"));
     dnsFilter->setMaxLength(1024);
@@ -395,7 +398,9 @@ MainWindow::MainWindow()
     file->addAction(tr("Save As..."), this, [this] { saveData(true); }, QKeySequence::SaveAs);
     file->addAction(tr("Quit"), this, &QWidget::close, QKeySequence::Quit);
     auto *edit = menuBar()->addMenu(tr("&Edit"));
-    edit->addAction(tr("Copy selected rows"), this, &MainWindow::copySelected, QKeySequence::Copy);
+    edit->addAction(tr("Copy selected rows"), this, [this, dnsPage] {
+        copySelected(tabs->currentWidget() == dnsPage ? dnsTable : table);
+    }, QKeySequence::Copy);
     auto *refreshAction = edit->addAction(tr("Refresh"), this, &MainWindow::refresh, QKeySequence::Refresh);
     autoRefreshAction = edit->addAction(tr("Automatic refresh"));
     autoRefreshAction->setCheckable(true);
@@ -1577,40 +1582,49 @@ void MainWindow::saveData(bool ask)
     }
 }
 
-void MainWindow::copySelected()
+void MainWindow::copySelected(QTableView *view)
 {
-    const QModelIndexList rows = table->selectionModel()->selectedRows();
+    const QModelIndexList rows = view->selectionModel()->selectedRows();
     QStringList lines;
     for (const QModelIndex &index : rows) {
         QStringList values;
-        for (int visual = 0; visual < proxy->columnCount(); ++visual) {
-            const int col = table->horizontalHeader()->logicalIndex(visual);
-            if (!table->isColumnHidden(col))
-                values << proxy->index(index.row(), col).data().toString();
+        for (int visual = 0; visual < view->horizontalHeader()->count(); ++visual) {
+            const int col = view->horizontalHeader()->logicalIndex(visual);
+            if (!view->isColumnHidden(col))
+                values << index.siblingAtColumn(col).data().toString();
         }
         lines << values.join(QLatin1Char('\t'));
     }
     QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
 }
 
-void MainWindow::copyColumn(int column)
+void MainWindow::copyColumn(QTableView *view, int column)
 {
     QStringList values;
-    for (const QModelIndex &index : table->selectionModel()->selectedRows())
-        values << proxy->index(index.row(), column).data().toString();
+    for (const QModelIndex &index : view->selectionModel()->selectedRows())
+        values << index.siblingAtColumn(column).data().toString();
     QApplication::clipboard()->setText(values.join(QLatin1Char('\n')));
 }
 
-void MainWindow::contextMenu(const QPoint &position)
+void MainWindow::contextMenu(QTableView *view, const QPoint &position)
 {
-    const QModelIndex index = table->indexAt(position);
+    const QModelIndex index = view->indexAt(position);
     if (!index.isValid())
         return;
-    if (!table->selectionModel()->isRowSelected(index.row(), QModelIndex()))
-        table->selectRow(index.row());
+    if (!view->selectionModel()->isRowSelected(index.row(), QModelIndex()))
+        view->selectRow(index.row());
     QMenu menu(this);
-    menu.addAction(tr("Copy selected rows"), this, &MainWindow::copySelected);
-    menu.addAction(tr("Copy column"), this, [this, index] { copyColumn(index.column()); });
+    menu.addAction(tr("Copy selected rows"), this, [this, view] { copySelected(view); });
+    menu.addAction(tr("Copy column"), this, [this, view, column = index.column()] {
+        copyColumn(view, column);
+    });
+    if (view == table)
+        addConnectionFilterActions(menu, index);
+    menu.exec(view->viewport()->mapToGlobal(position));
+}
+
+void MainWindow::addConnectionFilterActions(QMenu &menu, const QModelIndex &index)
+{
     auto addFilter = [this, index](bool negate) {
         QStringList terms;
         for (const QModelIndex &row : table->selectionModel()->selectedRows()) {
@@ -1645,5 +1659,4 @@ void MainWindow::contextMenu(const QPoint &position)
     };
     menu.addAction(tr("Filter in"), this, [addFilter] { addFilter(false); });
     menu.addAction(tr("Filter out"), this, [addFilter] { addFilter(true); });
-    menu.exec(table->viewport()->mapToGlobal(position));
 }

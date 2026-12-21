@@ -78,6 +78,8 @@ def main():
 
         def send_threaded_query():
             try:
+                with open("/proc/thread-self/comm", "w", encoding="ascii") as comm_file:
+                    comm_file.write("dns-worker")
                 with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as dns_socket:
                     dns_socket.bind(("::1", 0))
                     dns_socket.sendto(query, ("::1", 53))
@@ -95,7 +97,8 @@ def main():
             raise RuntimeError("No process-attribution event was received from the sender thread.")
         threaded_event = json.loads(process.stdout.readline())
         if (threaded_event.get("transport") != "UDP" or threaded_event.get("id") != 0x1234 or
-                threaded_event.get("pid") != event["pid"] or threaded_event.get("server") != "::1" or
+                threaded_event.get("pid") != event["pid"] or threaded_event.get("process") != expected_process or
+                threaded_event.get("server") != "::1" or
                 threaded_event.get("client") != "::1" or
                 threaded_event.get("clientPort") != threaded_ports[0]):
             raise RuntimeError(f"Unexpected threaded attribution: {threaded_event!r}")

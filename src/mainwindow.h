@@ -26,6 +26,7 @@ class QTabWidget;
 class QPushButton;
 class QCheckBox;
 class QCloseEvent;
+class QMenu;
 class ThemeManager;
 
 struct ConnectionSnapshot {
@@ -80,7 +81,7 @@ private:
     void refresh();
     void showSnapshot();
     void renderSnapshot();
-    void copySelected();
+    void copySelected(QTableView *view);
     void startHelper();
     void installHelper();
     void stopHelper();
@@ -90,8 +91,9 @@ private:
     void scheduleHostLookups();
     void updateHistory(const ConnectionSnapshot &snapshot);
     void saveData(bool ask);
-    void copyColumn(int column);
-    void contextMenu(const QPoint &position);
+    void copyColumn(QTableView *view, int column);
+    void contextMenu(QTableView *view, const QPoint &position);
+    void addConnectionFilterActions(QMenu &menu, const QModelIndex &index);
     void updateFilter();
     void startDnsCapture();
     void startDnsAttribution();

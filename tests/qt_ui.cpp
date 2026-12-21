@@ -7,11 +7,15 @@
 #include <QAbstractItemModel>
 #include <QAbstractButton>
 #include <QAction>
+#include <QClipboard>
+#include <QContextMenuEvent>
 #include <QLineEdit>
 #include <QHostInfo>
 #include <QMessageBox>
+#include <QMenu>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStandardItemModel>
 #include <QTemporaryDir>
 #include <QFile>
 #include <QDBusConnection>
@@ -119,6 +123,52 @@ private slots:
         });
         action->trigger();
         QVERIFY(seen);
+    }
+
+    void dnsHistoryCopiesSelectedRowsAndClickedColumn()
+    {
+        QStandardItemModel model(2, 2);
+        model.setItem(0, 0, new QStandardItem(QStringLiteral("alpha.example")));
+        model.setItem(0, 1, new QStandardItem(QStringLiteral("falkon")));
+        model.setItem(1, 0, new QStandardItem(QStringLiteral("beta.example")));
+        model.setItem(1, 1, new QStandardItem(QStringLiteral("resolver")));
+        MainWindow window;
+        auto *tabs = window.findChild<QTabWidget *>();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("dnsPeepTable"));
+        QVERIFY(tabs && table);
+        table->setModel(&model);
+        tabs->setCurrentIndex(tabs->count() - 1);
+        window.show();
+        table->selectAll();
+        const QPoint position = table->visualRect(model.index(1, 1)).center();
+        QCOMPARE(table->indexAt(position), model.index(1, 1));
+
+        const auto copy = [&](const QString &label) {
+            bool triggered = false;
+            QTimer timer;
+            timer.setSingleShot(true);
+            connect(&timer, &QTimer::timeout, &timer, [&] {
+                if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                    for (auto *action : menu->actions()) {
+                        if (action->text() == label) {
+                            action->trigger();
+                            triggered = true;
+                            break;
+                        }
+                    }
+                    menu->close();
+                }
+            });
+            timer.start(0);
+            QContextMenuEvent event(QContextMenuEvent::Mouse, position,
+                                    table->viewport()->mapToGlobal(position));
+            QApplication::sendEvent(table->viewport(), &event);
+            return triggered;
+        };
+        QVERIFY(copy(QStringLiteral("Copy selected rows")));
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("alpha.example\tfalkon\nbeta.example\tresolver"));
+        QVERIFY(copy(QStringLiteral("Copy column")));
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("falkon\nresolver"));
     }
 
     void csvEscapesUntrustedText()

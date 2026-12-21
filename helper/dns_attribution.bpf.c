@@ -5,6 +5,11 @@
 
 #define MAX_PACKET 4096
 
+struct task_struct {
+    struct task_struct *group_leader;
+    char comm[16];
+} __attribute__((preserve_access_index));
+
 struct ns_common { unsigned int inum; } __attribute__((preserve_access_index));
 struct net { struct ns_common ns; } __attribute__((preserve_access_index));
 typedef struct { struct net *net; } possible_net_t;
@@ -73,8 +78,9 @@ static __always_inline int record_udp(struct sk_buff *skb, int ipv6)
     event->timestamp_ns = bpf_ktime_get_ns();
     event->pid = bpf_get_current_pid_tgid() >> 32;
     event->length = length;
-    bpf_get_current_comm(event->comm, sizeof(event->comm));
-    if (bpf_probe_read_kernel(event->packet, length, head + offset)) {
+    struct task_struct *task = (void *)bpf_get_current_task();
+    if (BPF_CORE_READ_INTO(&event->comm, task, group_leader, comm) ||
+        bpf_probe_read_kernel(event->packet, length, head + offset)) {
         bpf_ringbuf_discard(event, 0);
         return 0;
     }

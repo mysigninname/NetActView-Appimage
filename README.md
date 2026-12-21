@@ -22,6 +22,8 @@ installing the separate helper and starting capture each use their own polkit
 authorization. Capture is kept in memory (4096 rows), and encrypted DNS cannot
 be decrypted. Use Clear or Export explicitly; DNS history is not saved
 automatically.
+In DNS History, right-click a row to copy the selected rows or the clicked
+column's values for those rows.
 
 The color scheme follows the desktop appearance portal when available, with
 a KDE color-configuration fallback. **View > Color scheme** also allows an
@@ -127,9 +129,10 @@ only displays packets from the selected interface. Transient events are matched
 in memory by both endpoints, DNS question and timing. Attribution requires
 kernel BTF (`/sys/kernel/btf/vmlinux`) and BPF tracing attachment support; the
 old syscall tracefs paths are not used. TCP and unmatched queries show **Unknown**.
-In PID namespaces, a reported PID may use the host PID namespace. A
-shared resolver such as systemd-resolved can appear instead of the original
-application, and encrypted DNS is not visible.
+The Process column shows the Linux process name, not the worker thread name.
+An application subprocess or a shared resolver such as systemd-resolved can
+appear instead of the parent application. In PID namespaces, a reported PID
+may use the host PID namespace. Encrypted DNS is not visible.
 
 For native builds, the helper can instead be installed with CMake. Configure
 the final prefix before building and install as root:
