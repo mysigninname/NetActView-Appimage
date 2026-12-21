@@ -16,6 +16,13 @@ Enable **Edit > Resolve host names** to perform reverse DNS lookups and show
 the Remote Host column. Lookups contact the configured resolver; the optional
 Local Host column can be enabled under **View > Columns**.
 
+DNS Peep is opt-in and captures plaintext UDP/TCP port 53 traffic only on a
+user-selected interface. The GUI never requests root privileges directly:
+installing the separate helper and starting capture each use their own polkit
+authorization. Capture is kept in memory (4096 rows), and encrypted DNS cannot
+be decrypted. Use Clear or Export explicitly; DNS history is not saved
+automatically.
+
 The color scheme follows the desktop appearance portal when available, with
 a KDE color-configuration fallback. **View > Color scheme** also allows an
 explicit light or dark palette. The bundled palette is not the native Breeze
@@ -63,7 +70,7 @@ and Qt 6 platform plugins, then supply the verified executables to the packer:
 
 ```sh
 python3 tools/build-appimage.py --binary build/netactview-qt \
-  --helper build/netactview-helper \
+  --helper build/netactview-helper --dns-capture build/netactview-dns-capture \
   --sharun /path/to/sharun-x86_64 --runtime /path/to/uruntime-appimage-squashfs-lite-x86_64 \
   --work-dir appimage-work
 ```
@@ -85,6 +92,15 @@ authentication agent and `/usr/bin/pkexec` are required. Installing or updating
 the helper is separate from authorizing process inspection. The installer is
 temporarily copied to `/tmp` so that polkit can access it even when the
 AppImage is mounted using FUSE; `/tmp` must allow executable files.
+
+## Optional DNS Peep capture
+
+The AppImage includes a separate DNS capture helper. Choose **Edit > Install
+DNS capture helper...** to install it in `/usr/local/libexec` and add a
+separate polkit action. Opening the **DNS Peep** tab and starting capture is
+always opt-in, and each capture run requests administrator authorization.
+Only the selected interface is captured; the helper permanently drops root,
+groups and capabilities before processing packets.
 
 For native builds, the helper can instead be installed with CMake. Configure
 the final prefix before building and install as root:

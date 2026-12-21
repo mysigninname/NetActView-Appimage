@@ -8,6 +8,8 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
+#include <QDateTime>
+#include <QRegularExpression>
 #include <QColor>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -17,6 +19,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QPushButton>
+#include <QTabWidget>
+#include <QNetworkInterface>
 #include <QHostAddress>
 #include <QHostInfo>
 #include <QJsonArray>
@@ -41,6 +46,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
+#include <QHBoxLayout>
 #include <QtConcurrentRun>
 #include <cstring>
 #include <limits>
@@ -227,7 +233,12 @@ MainWindow::MainWindow()
     : model(new QStandardItemModel(this)), proxy(new ConnectionFilter(this)),
       table(new QTableView(this)), filter(new QLineEdit(this)),
       status(new QLabel(this)), timer(new QTimer(this)), helperTimeout(new QTimer(this)),
-      helper(new QProcess(this)), theme(new ThemeManager(this)),
+      helper(new QProcess(this)), dnsCapture(new QProcess(this)), tabs(new QTabWidget(this)),
+      dnsModel(new QStandardItemModel(this)), dnsProxy(new QSortFilterProxyModel(this)),
+      dnsTable(new QTableView(this)), dnsFilter(new QLineEdit(this)),
+      dnsInterface(new QComboBox(this)), dnsStart(new QPushButton(tr("Start capture"), this)),
+      dnsStatus(new QLabel(tr("Capture stopped. No DNS packets are recorded."), this)),
+      theme(new ThemeManager(this)),
       helperAction(nullptr), dnsAction(nullptr), autoRefreshAction(nullptr),
       closedAction(nullptr), unestablishedAction(nullptr), colorsAction(nullptr),
       caseAction(nullptr), operatorsAction(nullptr), portNamesAction(nullptr), interval(nullptr), filterWarning(nullptr)
@@ -266,12 +277,76 @@ MainWindow::MainWindow()
     filterWarning->setVisible(false);
     connect(filter, &QLineEdit::textChanged, this, [this] { updateFilter(); });
 
-    auto *central = new QWidget(this);
-    auto *layout = new QVBoxLayout(central);
+    auto *connections = new QWidget(this);
+    auto *layout = new QVBoxLayout(connections);
     layout->addWidget(filter);
     layout->addWidget(filterWarning);
     layout->addWidget(table);
-    setCentralWidget(central);
+    tabs->addTab(connections, tr("Connections"));
+
+    dnsModel->setHorizontalHeaderLabels({
+        tr("Time"), tr("Transport"), tr("Client"), tr("Server"),
+        tr("Name"), tr("Type"), tr("Result")
+    });
+    dnsProxy->setSourceModel(dnsModel);
+    dnsProxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
+    dnsProxy->setFilterKeyColumn(-1);
+    dnsTable->setModel(dnsProxy);
+    dnsTable->setObjectName(QStringLiteral("dnsPeepTable"));
+    dnsTable->setSortingEnabled(true);
+    dnsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    dnsTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    dnsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    dnsTable->horizontalHeader()->setStretchLastSection(true);
+    dnsFilter->setObjectName(QStringLiteral("dnsPeepFilter"));
+    dnsFilter->setPlaceholderText(tr("Search DNS names, addresses or answers"));
+    dnsFilter->setMaxLength(1024);
+    dnsInterface->setObjectName(QStringLiteral("dnsPeepInterface"));
+    for (const auto &interface : QNetworkInterface::allInterfaces()) {
+        if (!(interface.flags() & QNetworkInterface::IsUp) ||
+            (interface.flags() & QNetworkInterface::IsLoopBack))
+            continue;
+        dnsInterface->addItem(interface.humanReadableName().isEmpty()
+                                  ? interface.name() : interface.humanReadableName() + " (" + interface.name() + ")",
+                              interface.name());
+    }
+    dnsInterface->insertItem(0, tr("Select interface"), QString());
+    dnsInterface->setCurrentIndex(0);
+    dnsInterface->setEnabled(false);
+    dnsStart->setObjectName(QStringLiteral("dnsPeepStart"));
+    dnsStart->setCheckable(true);
+    dnsStart->setEnabled(false);
+    dnsStatus->setObjectName(QStringLiteral("dnsPeepStatus"));
+    dnsStatus->setWordWrap(true);
+    auto *clearDns = new QPushButton(tr("Clear"), this);
+    clearDns->setObjectName(QStringLiteral("dnsPeepClear"));
+    auto *exportDns = new QPushButton(tr("Export"), this);
+    exportDns->setObjectName(QStringLiteral("dnsPeepExport"));
+    auto *dnsPage = new QWidget(this);
+    auto *dnsLayout = new QVBoxLayout(dnsPage);
+    auto *dnsControls = new QWidget(dnsPage);
+    auto *dnsControlLayout = new QHBoxLayout(dnsControls);
+    dnsControlLayout->setContentsMargins(0, 0, 0, 0);
+    dnsControlLayout->addWidget(dnsInterface);
+    dnsControlLayout->addWidget(dnsStart);
+    dnsControlLayout->addWidget(clearDns);
+    dnsControlLayout->addWidget(exportDns);
+    dnsLayout->addWidget(dnsStatus);
+    dnsLayout->addWidget(dnsControls);
+    dnsLayout->addWidget(dnsFilter);
+    dnsLayout->addWidget(dnsTable);
+    tabs->addTab(dnsPage, tr("DNS Peep"));
+    setCentralWidget(tabs);
+    connect(dnsFilter, &QLineEdit::textChanged, this, &MainWindow::updateDnsFilter);
+    connect(dnsStart, &QPushButton::toggled, this, [this](bool enabled) {
+        if (enabled) startDnsCapture(); else stopDnsCapture();
+    });
+    connect(clearDns, &QPushButton::clicked, this, &MainWindow::clearDnsData);
+    connect(exportDns, &QPushButton::clicked, this, &MainWindow::exportDnsData);
+    dnsInterface->setEnabled(dnsInterface->count() > 1 &&
+                             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
+                             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false));
+    dnsStart->setEnabled(dnsInterface->isEnabled());
     status->setWordWrap(true);
     statusBar()->addWidget(status, 1);
 
@@ -305,6 +380,9 @@ MainWindow::MainWindow()
     auto *installAction = edit->addAction(tr("Install privileged helper..."));
     installAction->setObjectName(QStringLiteral("installPrivilegedHelper"));
     connect(installAction, &QAction::triggered, this, &MainWindow::installHelper);
+    auto *installDnsAction = edit->addAction(tr("Install DNS capture helper..."));
+    installDnsAction->setObjectName(QStringLiteral("installDnsCaptureHelper"));
+    connect(installDnsAction, &QAction::triggered, this, &MainWindow::installDnsCapture);
     dnsAction = edit->addAction(tr("Resolve host names"));
     dnsAction->setObjectName(QStringLiteral("resolveHostNames"));
     dnsAction->setCheckable(true);
@@ -383,6 +461,24 @@ MainWindow::MainWindow()
         if (helperAction->isChecked())
             helperFailed(helperWarning.isEmpty() ? tr("Authorization was cancelled or the helper stopped.") : helperWarning);
     });
+    connect(dnsCapture, &QProcess::readyReadStandardOutput, this, &MainWindow::readDnsCapture);
+    connect(dnsCapture, &QProcess::readyReadStandardError, this, [this] {
+        const QString message = QString::fromLocal8Bit(dnsCapture->readAllStandardError()).trimmed();
+        if (!message.isEmpty())
+            dnsStatus->setText(tr("DNS capture error: %1").arg(message.left(2048)));
+    });
+    connect(dnsCapture, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (dnsStart->isChecked() && error != QProcess::Crashed)
+            dnsCaptureFailed(tr("DNS capture error: %1").arg(dnsCapture->errorString()));
+    });
+    connect(dnsCapture, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int, QProcess::ExitStatus status) {
+        if (dnsStart->isChecked()) {
+            dnsCaptureFailed(status == QProcess::NormalExit
+                                 ? tr("Authorization was cancelled or capture stopped.")
+                                 : tr("DNS capture stopped unexpectedly."));
+        }
+    });
     auto *toolbar = addToolBar(tr("Actions"));
     toolbar->addAction(save);
     toolbar->addAction(refreshAction);
@@ -437,12 +533,14 @@ MainWindow::~MainWindow()
     for (int id : std::as_const(hostnameRequests))
         QHostInfo::abortHostLookup(id);
     stopHelper();
+    stopDnsCapture();
     watcher.waitForFinished();
     nactv_net_free();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    stopDnsCapture();
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/columns"), table->horizontalHeader()->saveState());
@@ -757,6 +855,232 @@ void MainWindow::stopHelper()
         }
     }
     renderSnapshot();
+}
+
+void MainWindow::startDnsCapture()
+{
+    if (dnsInterface->currentData().toString().isEmpty()) {
+        dnsCaptureFailed(tr("Select a specific network interface."));
+        return;
+    }
+    if (QMessageBox::question(this, tr("Start DNS Peep"),
+            tr("DNS Peep will inspect plaintext UDP and TCP port 53 traffic on %1. "
+               "Names and answers may reveal browsing activity. Capture is local only, "
+               "in memory, and encrypted DNS cannot be decrypted.\n\nContinue?")
+                .arg(dnsInterface->currentText())) != QMessageBox::Yes) {
+        const QSignalBlocker blocker(dnsStart);
+        dnsStart->setChecked(false);
+        return;
+    }
+    const QString capturePath = QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH);
+    const QString policyPath = QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH);
+    if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
+        dnsCaptureFailed(tr("A trusted /usr/bin/pkexec is required. Install your distribution's polkit package."));
+        return;
+    }
+    if (!trustedFile(capturePath, true) || !trustedFile(policyPath, false)) {
+        dnsCaptureFailed(tr("The DNS capture helper or policy is missing or untrusted. Use Edit > Install DNS capture helper."));
+        return;
+    }
+    dnsReady = false;
+    dnsOutput.clear();
+    dnsStatus->setText(tr("Waiting for administrator authorization..."));
+    dnsCapture->start(QStringLiteral("/usr/bin/pkexec"),
+                      {capturePath, QStringLiteral("--capture"), dnsInterface->currentData().toString()});
+}
+
+void MainWindow::stopDnsCapture()
+{
+    dnsReady = false;
+    dnsOutput.clear();
+    if (dnsCapture->state() != QProcess::NotRunning) {
+        dnsCapture->closeWriteChannel();
+        if (!dnsCapture->waitForFinished(500)) {
+            dnsCapture->kill();
+            dnsCapture->waitForFinished(1000);
+        }
+    }
+    dnsStatus->setText(tr("Capture stopped. No DNS packets are recorded."));
+}
+
+void MainWindow::dnsCaptureFailed(const QString &message)
+{
+    qWarning().noquote() << tr("DNS capture failed: %1").arg(message);
+    const QSignalBlocker blocker(dnsStart);
+    dnsStart->setChecked(false);
+    stopDnsCapture();
+    dnsStatus->setText(tr("DNS capture stopped: %1").arg(message.left(2048)));
+    QMessageBox::warning(this, tr("DNS capture failed"), message);
+}
+
+void MainWindow::installDnsCapture()
+{
+    const QByteArray sharunDir = qgetenv("SHARUN_DIR");
+    const QString installer = QDir(QString::fromLocal8Bit(sharunDir))
+                                  .filePath(QStringLiteral("shared/libexec/netactview-dns-capture"));
+    if (sharunDir.isEmpty() || !QFileInfo(installer).isExecutable()) {
+        QMessageBox::warning(this, tr("DNS capture installation unavailable"),
+                             tr("The bundled DNS capture installer is only available in the AppImage."));
+        return;
+    }
+    if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
+        QMessageBox::warning(this, tr("DNS capture installation unavailable"),
+                             tr("A trusted /usr/bin/pkexec is required. Install your distribution's polkit package."));
+        return;
+    }
+    if (QMessageBox::question(this, tr("Install DNS capture helper"),
+            tr("Install the bundled DNS capture helper as root in %1 and its polkit policy in %2?\n\n"
+               "Capture is opt-in and requires a separate authorization. "
+               "Only proceed if you trust this AppImage.")
+                .arg(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH),
+                     QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH)))
+        != QMessageBox::Yes)
+        return;
+    auto directory = std::make_shared<QTemporaryDir>(QStringLiteral("/tmp/netactview-dns-installer-XXXXXX"));
+    QString stageError;
+    const QString stagedInstaller = stageInstaller(installer, *directory, stageError,
+                                                   QStringLiteral("netactview-dns-capture"));
+    if (stagedInstaller.isEmpty()) {
+        QMessageBox::warning(this, tr("DNS capture installation failed"),
+                             tr("Could not prepare the installer: %1").arg(stageError));
+        return;
+    }
+    auto *process = new QProcess(this);
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, process, directory](int code, QProcess::ExitStatus status) {
+        const QString error = QString::fromLocal8Bit(process->readAllStandardError()).trimmed().left(4096);
+        if (status == QProcess::NormalExit && code == 0 &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false)) {
+            dnsInterface->setEnabled(dnsInterface->count() > 1);
+            dnsStart->setEnabled(dnsInterface->isEnabled());
+            dnsStatus->setText(tr("DNS capture helper installed. Select an interface and start capture."));
+            QMessageBox::information(this, tr("DNS capture helper installed"),
+                                     tr("Installation complete. DNS capture requires a separate authorization."));
+        } else {
+            QMessageBox::warning(this, tr("DNS capture installation failed"),
+                                 error.isEmpty() ? tr("Installation was cancelled or failed.") : error);
+        }
+        process->deleteLater();
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
+        QMessageBox::warning(this, tr("DNS capture installation failed"), process->errorString());
+        process->deleteLater();
+    });
+    process->start(QStringLiteral("/usr/bin/pkexec"), {stagedInstaller, QStringLiteral("--install")});
+}
+
+void MainWindow::readDnsCapture()
+{
+    if (!dnsStart->isChecked()) {
+        dnsCapture->readAllStandardOutput();
+        return;
+    }
+    dnsOutput += dnsCapture->readAllStandardOutput();
+    if (dnsOutput.size() > 1024 * 1024) {
+        dnsCaptureFailed(tr("The DNS capture helper returned too much data."));
+        return;
+    }
+    qsizetype newline;
+    while ((newline = dnsOutput.indexOf('\n')) >= 0) {
+        const QByteArray line = dnsOutput.left(newline);
+        dnsOutput.remove(0, newline + 1);
+        QJsonParseError error{};
+        const QJsonDocument document = QJsonDocument::fromJson(line, &error);
+        if (error.error != QJsonParseError::NoError || !document.isObject()) {
+            dnsCaptureFailed(tr("The DNS capture helper returned invalid data."));
+            return;
+        }
+        const QJsonObject object = document.object();
+        if (object.value("ready").toBool()) {
+            dnsReady = true;
+            dnsStatus->setText(tr("Capturing plaintext DNS traffic on %1.")
+                                   .arg(dnsInterface->currentText()));
+            continue;
+        }
+        if (object.contains("dropped")) {
+            dnsStatus->setText(tr("Capturing on %1. Dropped packets: %2.")
+                                   .arg(dnsInterface->currentText())
+                                   .arg(object.value("dropped").toDouble()));
+            continue;
+        }
+        if (object.contains("warning")) {
+            const int count = object.value("count").toInt();
+            dnsStatus->setText(tr("Capture warning: %1 (%2 packets).")
+                                   .arg(object.value("warning").toString().left(512)).arg(count));
+            continue;
+        }
+        if (!dnsReady || !object.contains("name"))
+            continue;
+        if (dnsModel->rowCount() >= 4096)
+            dnsModel->removeRow(0);
+        const ushort type = object.value("type").toInt();
+        QString typeName;
+        switch (type) {
+        case 1: typeName = QStringLiteral("A"); break;
+        case 28: typeName = QStringLiteral("AAAA"); break;
+        case 5: typeName = QStringLiteral("CNAME"); break;
+        case 12: typeName = QStringLiteral("PTR"); break;
+        case 2: typeName = QStringLiteral("NS"); break;
+        default: typeName = QString::number(type); break;
+        }
+        dnsModel->appendRow({
+            new QStandardItem(QDateTime::currentDateTime().toString(Qt::ISODateWithMs)),
+            new QStandardItem(object.value("transport").toString()),
+            new QStandardItem(object.value("client").toString()),
+            new QStandardItem(object.value("server").toString()),
+            new QStandardItem(object.value("name").toString()),
+            new QStandardItem(typeName),
+            new QStandardItem(object.value("result").toString())
+        });
+    }
+}
+
+void MainWindow::updateDnsFilter()
+{
+    dnsProxy->setFilterRegularExpression(QRegularExpression::escape(dnsFilter->text()));
+}
+
+void MainWindow::clearDnsData()
+{
+    dnsModel->removeRows(0, dnsModel->rowCount());
+}
+
+void MainWindow::exportDnsData()
+{
+    if (dnsProxy->rowCount() == 0) {
+        QMessageBox::information(this, tr("Nothing to export"), tr("There are no DNS Peep rows to export."));
+        return;
+    }
+    const QString name = QFileDialog::getSaveFileName(this, tr("Export DNS Peep"),
+                                                       QString(), tr("CSV files (*.csv);;Text files (*.txt)"));
+    if (name.isEmpty())
+        return;
+    QSaveFile file(name.endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive) ||
+                           name.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive)
+                       ? name : name + QStringLiteral(".csv"));
+    if (!file.open(QIODevice::WriteOnly)) {
+        QMessageBox::critical(this, tr("Export failed"), file.errorString());
+        return;
+    }
+    QTextStream out(&file);
+    const bool csv = !file.fileName().endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive);
+    QStringList values;
+    for (int col = 0; col < dnsProxy->columnCount(); ++col)
+        values << (csv ? csvField(dnsModel->horizontalHeaderItem(col)->text())
+                       : dnsModel->horizontalHeaderItem(col)->text());
+    out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
+    for (int row = 0; row < dnsProxy->rowCount(); ++row) {
+        values.clear();
+        for (int col = 0; col < dnsProxy->columnCount(); ++col) {
+            const QString text = dnsProxy->index(row, col).data().toString();
+            values << (csv ? csvField(text) : text);
+        }
+        out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
+    }
+    out.flush();
+    if (out.status() != QTextStream::Ok || !file.commit())
+        QMessageBox::critical(this, tr("Export failed"), file.errorString());
 }
 
 void MainWindow::helperFailed(const QString &message)

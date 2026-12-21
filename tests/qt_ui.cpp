@@ -17,6 +17,10 @@
 #include <QDBusConnection>
 #include <QDBusVariant>
 #include <QTableView>
+#include <QTabWidget>
+#include <QPushButton>
+#include <QComboBox>
+#include <QLabel>
 #include <QTimer>
 #include <QtTest>
 #include <arpa/inet.h>
@@ -52,6 +56,28 @@ private slots:
         QSettings settings;
         settings.clear();
         settings.sync();
+    }
+
+    void dnsPeepTabAndControlsExist()
+    {
+        MainWindow window;
+        window.show();
+        auto *tabs = window.findChild<QTabWidget *>();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("dnsPeepTable"));
+        auto *filter = window.findChild<QLineEdit *>(QStringLiteral("dnsPeepFilter"));
+        auto *interface = window.findChild<QComboBox *>(QStringLiteral("dnsPeepInterface"));
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("dnsPeepStart"));
+        auto *clear = window.findChild<QPushButton *>(QStringLiteral("dnsPeepClear"));
+        auto *exportButton = window.findChild<QPushButton *>(QStringLiteral("dnsPeepExport"));
+        auto *status = window.findChild<QLabel *>(QStringLiteral("dnsPeepStatus"));
+        QVERIFY(tabs && table && filter && interface && start && clear && exportButton && status);
+        QVERIFY(tabs->count() >= 2);
+        QCOMPARE(tabs->tabText(tabs->count() - 1), QStringLiteral("DNS Peep"));
+        QVERIFY(table->isSortingEnabled());
+        QVERIFY(table->model()->columnCount() == 7);
+        QCOMPARE(filter->text(), QString());
+        QCOMPARE(start->isChecked(), false);
+        QCOMPARE(status->text(), QStringLiteral("Capture stopped. No DNS packets are recorded."));
     }
 
     void csvEscapesUntrustedText()

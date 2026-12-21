@@ -5,7 +5,8 @@
 #include <QFile>
 #include <QTemporaryDir>
 
-QString stageInstaller(const QString &source, const QTemporaryDir &directory, QString &error)
+QString stageInstaller(const QString &source, const QTemporaryDir &directory, QString &error,
+                       const QString &name)
 {
     if (!directory.isValid()) {
         error = directory.errorString();
@@ -17,7 +18,7 @@ QString stageInstaller(const QString &source, const QTemporaryDir &directory, QS
         error = QObject::tr("Cannot make the temporary installer directory accessible.");
         return {};
     }
-    const QString destination = QDir(directory.path()).filePath(QStringLiteral("netactview-helper"));
+    const QString destination = QDir(directory.path()).filePath(name);
     QFile copy(source);
     if (!copy.copy(destination)) {
         error = copy.errorString();

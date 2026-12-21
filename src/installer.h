@@ -5,4 +5,5 @@
 
 class QTemporaryDir;
 
-QString stageInstaller(const QString &source, const QTemporaryDir &directory, QString &error);
+QString stageInstaller(const QString &source, const QTemporaryDir &directory, QString &error,
+                       const QString &name = QStringLiteral("netactview-helper"));

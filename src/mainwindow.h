@@ -21,6 +21,8 @@ class QTimer;
 class QLabel;
 class QAction;
 class QComboBox;
+class QTabWidget;
+class QPushButton;
 class QCloseEvent;
 class ThemeManager;
 
@@ -82,6 +84,14 @@ private:
     void copyColumn(int column);
     void contextMenu(const QPoint &position);
     void updateFilter();
+    void startDnsCapture();
+    void stopDnsCapture();
+    void installDnsCapture();
+    void readDnsCapture();
+    void dnsCaptureFailed(const QString &message);
+    void exportDnsData();
+    void clearDnsData();
+    void updateDnsFilter();
 
     QStandardItemModel *model;
     QSortFilterProxyModel *proxy;
@@ -93,6 +103,15 @@ private:
     QFutureWatcher<ConnectionSnapshot> watcher;
     ConnectionSnapshot lastSnapshot;
     QProcess *helper;
+    QProcess *dnsCapture;
+    QTabWidget *tabs;
+    QStandardItemModel *dnsModel;
+    QSortFilterProxyModel *dnsProxy;
+    QTableView *dnsTable;
+    QLineEdit *dnsFilter;
+    QComboBox *dnsInterface;
+    QPushButton *dnsStart;
+    QLabel *dnsStatus;
     ThemeManager *theme;
     QAction *helperAction;
     QAction *dnsAction;
@@ -116,6 +135,8 @@ private:
     QHash<QString, ProcessDetails> privilegedProcesses;
     bool helperReady = false;
     bool helperPending = false;
+    bool dnsReady = false;
+    QByteArray dnsOutput;
     QString helperWarning;
     QHash<QString, QString> hostnames;
     QHash<QString, int> hostnameRequests;

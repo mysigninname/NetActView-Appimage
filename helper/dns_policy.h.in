@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+static const char dnsCapturePolicy[] = R"POLICY(@NETACTVIEW_DNS_POLICY_XML@)POLICY";

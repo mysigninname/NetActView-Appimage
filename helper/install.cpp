@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#ifdef DNS_CAPTURE_BUILD
+#include "dns_policy.h"
+#else
 #include "policy.h"
+#endif
 
 #include <cerrno>
 #include <fcntl.h>
@@ -124,6 +128,10 @@ void installHelper()
         }
     });
     installFile(NETACTVIEW_POLICY_PATH, 0644, [](int output) {
+#ifdef DNS_CAPTURE_BUILD
+        writeAll(output, dnsCapturePolicy, sizeof dnsCapturePolicy - 1);
+#else
         writeAll(output, helperPolicy, sizeof helperPolicy - 1);
+#endif
     });
 }

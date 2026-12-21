@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.1.1 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.2.0 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -21,18 +21,23 @@ foreach(language et it pt ro ru)
 endforeach()
 add_custom_target(translations ALL DEPENDS ${TRANSLATION_FILES})
 
-option(NETACTVIEW_INSTALL_HELPER "Install the privileged process-inspection helper and polkit policy" OFF)
+option(NETACTVIEW_INSTALL_HELPER "Install privileged helpers and polkit policies" OFF)
 set(NETACTVIEW_HELPER_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-helper")
+set(NETACTVIEW_DNS_CAPTURE_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-capture")
 set(NETACTVIEW_POLKIT_ACTIONS_DIR "/usr/share/polkit-1/actions" CACHE PATH "System polkit action directory")
 set(NETACTVIEW_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.inspect.policy")
-foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH)
+set(NETACTVIEW_DNS_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-capture.policy")
+foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH NETACTVIEW_DNS_CAPTURE_PATH NETACTVIEW_DNS_POLICY_PATH)
     if(NOT "${${path}}" MATCHES "^/[a-zA-Z0-9_./-]+$" OR "${${path}}" MATCHES "(^|/)\\.\\.(/|$)")
         message(FATAL_ERROR "Unsafe installation path: ${${path}}")
     endif()
 endforeach()
 configure_file(data/org.netactview.inspect.policy.in org.netactview.inspect.policy @ONLY)
+configure_file(data/org.netactview.dns-capture.policy.in org.netactview.dns-capture.policy @ONLY)
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy" NETACTVIEW_POLICY_XML)
 configure_file(helper/policy.h.in policy.h @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-capture.policy" NETACTVIEW_DNS_POLICY_XML)
+configure_file(helper/dns_policy.h.in dns_policy.h @ONLY)
 
 add_library(netactview_backend STATIC
     legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
@@ -45,6 +50,8 @@ target_compile_features(netactview-qt PRIVATE cxx_std_17)
 target_compile_definitions(netactview-qt PRIVATE
     NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
+    NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
+    NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
     NETACTVIEW_VERSION="${PROJECT_VERSION}"
     NETACTVIEW_LOCALE_DIR="${CMAKE_INSTALL_FULL_DATADIR}/locale")
 add_dependencies(netactview-qt translations)
@@ -58,9 +65,23 @@ target_compile_definitions(netactview-helper PRIVATE
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}")
 target_compile_options(netactview-helper PRIVATE -fstack-protector-strong)
 target_link_options(netactview-helper PRIVATE -static-pie -Wl,-z,noexecstack)
+
+add_executable(netactview-dns-capture helper/dns_capture.cpp helper/install.cpp
+    src/dns_pipeline.cpp src/dns_packet.cpp src/dns_tcp.cpp src/dns_message.cpp src/dns_tracker.cpp)
+target_compile_features(netactview-dns-capture PRIVATE cxx_std_17)
+target_include_directories(netactview-dns-capture PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(netactview-dns-capture PRIVATE
+    DNS_CAPTURE_BUILD=1
+    NETACTVIEW_HELPER_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
+    NETACTVIEW_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}")
+target_compile_options(netactview-dns-capture PRIVATE -fstack-protector-strong)
+target_link_options(netactview-dns-capture PRIVATE -static-pie -Wl,-z,noexecstack)
 if(NETACTVIEW_INSTALL_HELPER)
     install(TARGETS netactview-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(TARGETS netactview-dns-capture RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy"
+            DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-capture.policy"
             DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
 endif()
 
@@ -70,6 +91,27 @@ install(FILES legacy/data/netactview.png DESTINATION ${CMAKE_INSTALL_DATADIR}/ic
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(dns-message-test tests/dns_message_test.cpp src/dns_message.cpp)
+    target_compile_features(dns-message-test PRIVATE cxx_std_17)
+    target_include_directories(dns-message-test PRIVATE src)
+    add_test(NAME dns-message COMMAND dns-message-test)
+    add_executable(dns-tracker-test tests/dns_tracker_test.cpp src/dns_tracker.cpp)
+    target_compile_features(dns-tracker-test PRIVATE cxx_std_17)
+    target_include_directories(dns-tracker-test PRIVATE src)
+    add_test(NAME dns-tracker COMMAND dns-tracker-test)
+    add_executable(dns-tcp-test tests/dns_tcp_test.cpp src/dns_tcp.cpp)
+    target_compile_features(dns-tcp-test PRIVATE cxx_std_17)
+    target_include_directories(dns-tcp-test PRIVATE src)
+    add_test(NAME dns-tcp COMMAND dns-tcp-test)
+    add_executable(dns-packet-test tests/dns_packet_test.cpp src/dns_packet.cpp)
+    target_compile_features(dns-packet-test PRIVATE cxx_std_17)
+    target_include_directories(dns-packet-test PRIVATE src)
+    add_test(NAME dns-packet COMMAND dns-packet-test)
+    add_executable(dns-pipeline-test tests/dns_pipeline_test.cpp
+        src/dns_pipeline.cpp src/dns_packet.cpp src/dns_tcp.cpp src/dns_message.cpp src/dns_tracker.cpp)
+    target_compile_features(dns-pipeline-test PRIVATE cxx_std_17)
+    target_include_directories(dns-pipeline-test PRIVATE src)
+    add_test(NAME dns-pipeline COMMAND dns-pipeline-test)
     add_test(NAME version COMMAND netactview-qt --version)
     set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Net Activity Viewer ${PROJECT_VERSION}")
     find_package(Qt6 6.2 REQUIRED COMPONENTS Test)
@@ -78,7 +120,9 @@ if(BUILD_TESTING)
     target_compile_features(qt-ui-test PRIVATE cxx_std_17)
     target_compile_definitions(qt-ui-test PRIVATE
         NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
-        NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}")
+        NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
+        NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
+        NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}")
     target_include_directories(qt-ui-test PRIVATE src)
     target_link_libraries(qt-ui-test PRIVATE netactview_backend Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test Qt6::DBus)
     find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
@@ -92,5 +136,7 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME helper-protocol
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py $<TARGET_FILE:netactview-helper>)
+        add_test(NAME dns-capture
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_capture_test.py $<TARGET_FILE:netactview-dns-capture>)
     endif()
 endif()

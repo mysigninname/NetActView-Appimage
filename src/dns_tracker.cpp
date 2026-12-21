@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "dns_tracker.h"
+
+#include <algorithm>
+#include <cctype>
+
+namespace dns {
+namespace {
+std::string key(const Message &message, const std::string &transport, const Endpoint &client,
+                const Endpoint &server)
+{
+    std::string name = message.name;
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return transport + "|" + client.address + "|" + std::to_string(client.port) + "|" +
+           server.address + "|" + std::to_string(server.port) + "|" + std::to_string(message.id) +
+           "|" + std::to_string(message.type) + "|" + std::to_string(message.recordClass) + "|" + name;
+}
+}
+
+std::vector<Event> Tracker::expire(Time now)
+{
+    std::vector<Event> events;
+    for (auto it = pending.begin(); it != pending.end();) {
+        if (now - it->second.timestamp >= std::chrono::seconds(5)) {
+            Event event = std::move(it->second.event);
+            event.timedOut = true;
+            event.result = "No response within 5 seconds";
+            events.push_back(std::move(event));
+            it = pending.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return events;
+}
+
+std::vector<Event> Tracker::ingest(const Message &message, const std::string &transport,
+                                   const Endpoint &source, const Endpoint &destination, Time now)
+{
+    std::vector<Event> events = expire(now);
+    const Endpoint &client = message.response ? destination : source;
+    const Endpoint &server = message.response ? source : destination;
+    const std::string id = key(message, transport, client, server);
+    if (!message.response) {
+        auto found = pending.find(id);
+        if (found != pending.end()) {
+            found->second.timestamp = now;
+        } else if (pending.size() < 4096) {
+            pending.emplace(id, Pending{Event{transport, client.address, server.address,
+                                               message.name, {}, message.type, false}, now});
+        } else {
+            events.push_back(Event{transport, client.address, server.address, message.name,
+                                   "Query not tracked: pending limit reached", message.type, false});
+        }
+        return events;
+    }
+    auto found = pending.find(id);
+    if (found == pending.end()) return events;
+    Event event = std::move(found->second.event);
+    pending.erase(found);
+    if (message.responseCode) {
+        event.result = "DNS error " + std::to_string(message.responseCode);
+    } else if (message.answers.empty()) {
+        event.result = "No supported answers";
+    } else {
+        for (const auto &answer : message.answers) {
+            if (!event.result.empty()) event.result += ", ";
+            event.result += answer;
+        }
+    }
+    if (message.truncated) event.result += " (truncated)";
+    events.push_back(std::move(event));
+    return events;
+}
+}
