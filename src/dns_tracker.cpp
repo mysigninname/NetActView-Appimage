@@ -16,6 +16,24 @@ std::string key(const Message &message, const std::string &transport, const Endp
            server.address + "|" + std::to_string(server.port) + "|" + std::to_string(message.id) +
            "|" + std::to_string(message.type) + "|" + std::to_string(message.recordClass) + "|" + name;
 }
+
+std::string responseCodeName(uint8_t code)
+{
+    switch (code) {
+    case 1: return "FORMERR";
+    case 2: return "SERVFAIL";
+    case 3: return "NXDOMAIN";
+    case 4: return "NOTIMP";
+    case 5: return "REFUSED";
+    case 6: return "YXDOMAIN";
+    case 7: return "YXRRSET";
+    case 8: return "NXRRSET";
+    case 9: return "NOTAUTH";
+    case 10: return "NOTZONE";
+    case 11: return "DSOTYPENI";
+    default: return "DNS error " + std::to_string(code);
+    }
+}
 }
 
 std::vector<Event> Tracker::expire(Time now)
@@ -60,7 +78,7 @@ std::vector<Event> Tracker::ingest(const Message &message, const std::string &tr
     Event event = std::move(found->second.event);
     pending.erase(found);
     if (message.responseCode) {
-        event.result = "DNS error " + std::to_string(message.responseCode);
+        event.result = responseCodeName(message.responseCode);
     } else if (message.answers.empty()) {
         event.result = "No supported answers";
     } else {

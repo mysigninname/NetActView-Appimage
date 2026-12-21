@@ -21,6 +21,18 @@ int main()
     check(tracker.ingest(response, "UDP", {"192.0.2.9", 53}, client, now).empty(), "reject unrelated response");
     const auto matched = tracker.ingest(response, "UDP", server, client, now);
     check(matched.size() == 1 && matched[0].result == "A: 192.0.2.3", "match response");
+    for (const auto &test : {std::pair<uint8_t, const char *>{5, "REFUSED"},
+                             {3, "NXDOMAIN"}, {2, "SERVFAIL"}, {12, "DNS error 12"}}) {
+        tracker.ingest(query, "UDP", client, server, now);
+        response.responseCode = test.first;
+        const auto result = tracker.ingest(response, "UDP", server, client, now);
+        check(result.size() == 1 && result[0].result == test.second, "display response code");
+    }
+    response.responseCode = 5;
+    response.truncated = true;
+    tracker.ingest(query, "UDP", client, server, now);
+    const auto truncated = tracker.ingest(response, "UDP", server, client, now);
+    check(truncated.size() == 1 && truncated[0].result == "REFUSED (truncated)", "retain truncation warning");
     tracker.ingest(query, "TCP", client, server, now);
     check(tracker.expire(now + std::chrono::seconds(4)).empty(), "do not expire early");
     const auto expired = tracker.expire(now + std::chrono::seconds(5));

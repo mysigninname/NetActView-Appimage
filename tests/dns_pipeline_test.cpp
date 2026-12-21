@@ -60,6 +60,12 @@ int main()
     const auto udp = pipeline.ingest(ipUdp(answer, true), local, now);
     check(udp.events.size() == 1 && udp.events[0].name == "example.com" &&
           udp.events[0].result == "A: 192.0.2.3", "UDP query and response");
+    auto refusedAnswer = query;
+    refusedAnswer[2] = 0x81; refusedAnswer[3] = 0x85;
+    pipeline.ingest(ipUdp(query, false), local, now);
+    const auto refused = pipeline.ingest(ipUdp(refusedAnswer, true), local, now);
+    check(refused.events.size() == 1 && refused.events[0].result == "REFUSED",
+          "decode REFUSED response code from DNS wire");
     check(pipeline.ingest(ipUdp(query, false), {"198.51.100.1"}, now).events.empty(),
           "ignore packets outside local addresses");
     pipeline.ingest(ipTcp({}, false, 100, true), local, now);

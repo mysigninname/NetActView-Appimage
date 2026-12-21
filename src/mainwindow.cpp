@@ -286,7 +286,7 @@ MainWindow::MainWindow()
 
     dnsModel->setHorizontalHeaderLabels({
         tr("Time"), tr("Transport"), tr("Client"), tr("Server"),
-        tr("Name"), tr("Type"), tr("Result")
+        tr("Name"), tr("Type"), tr("Result"), tr("Process"), tr("PID")
     });
     dnsProxy->setSourceModel(dnsModel);
     dnsProxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
@@ -303,8 +303,7 @@ MainWindow::MainWindow()
     dnsFilter->setMaxLength(1024);
     dnsInterface->setObjectName(QStringLiteral("dnsPeepInterface"));
     for (const auto &interface : QNetworkInterface::allInterfaces()) {
-        if (!(interface.flags() & QNetworkInterface::IsUp) ||
-            (interface.flags() & QNetworkInterface::IsLoopBack))
+        if (!(interface.flags() & QNetworkInterface::IsUp))
             continue;
         dnsInterface->addItem(interface.humanReadableName().isEmpty()
                                   ? interface.name() : interface.humanReadableName() + " (" + interface.name() + ")",
@@ -312,7 +311,6 @@ MainWindow::MainWindow()
     }
     dnsInterface->insertItem(0, tr("Select interface"), QString());
     dnsInterface->setCurrentIndex(0);
-    dnsInterface->setEnabled(false);
     dnsStart->setObjectName(QStringLiteral("dnsPeepStart"));
     dnsStart->setCheckable(true);
     dnsStart->setEnabled(false);
@@ -335,18 +333,23 @@ MainWindow::MainWindow()
     dnsLayout->addWidget(dnsControls);
     dnsLayout->addWidget(dnsFilter);
     dnsLayout->addWidget(dnsTable);
-    tabs->addTab(dnsPage, tr("DNS Peep"));
+    tabs->addTab(dnsPage, tr("DNS History"));
     setCentralWidget(tabs);
     connect(dnsFilter, &QLineEdit::textChanged, this, &MainWindow::updateDnsFilter);
+    connect(dnsInterface, &QComboBox::currentIndexChanged, this, &MainWindow::updateDnsControls);
     connect(dnsStart, &QPushButton::toggled, this, [this](bool enabled) {
         if (enabled) startDnsCapture(); else stopDnsCapture();
     });
     connect(clearDns, &QPushButton::clicked, this, &MainWindow::clearDnsData);
     connect(exportDns, &QPushButton::clicked, this, &MainWindow::exportDnsData);
-    dnsInterface->setEnabled(dnsInterface->count() > 1 &&
-                             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
-                             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false));
-    dnsStart->setEnabled(dnsInterface->isEnabled());
+    dnsCaptureAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
+                          trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false);
+    connect(dnsCapture, &QProcess::stateChanged, this, [this] { updateDnsControls(); });
+    updateDnsControls();
+    if (dnsInterface->count() <= 1)
+        dnsStatus->setText(tr("No active network interfaces are available."));
+    else if (!dnsCaptureAvailable)
+        dnsStatus->setText(tr("Select an interface. Install the DNS capture helper from Edit before starting capture."));
     status->setWordWrap(true);
     statusBar()->addWidget(status, 1);
 
@@ -442,6 +445,22 @@ MainWindow::MainWindow()
             static_cast<ConnectionFilter *>(proxy)->columnsChanged();
         });
     }
+    auto *help = menuBar()->addMenu(tr("&Help"));
+    auto *dnsHelp = help->addAction(tr("DNS History"));
+    dnsHelp->setObjectName(QStringLiteral("dnsHistoryHelp"));
+    connect(dnsHelp, &QAction::triggered, this, [this] {
+        QMessageBox::information(this, tr("DNS History help"),
+            tr("DNS History records plaintext UDP and TCP DNS traffic on port 53 on the "
+               "selected interface. Select the loopback interface to see queries to a local "
+               "DNS stub. Encrypted DNS traffic cannot be decoded by this feature.\n\n"
+               "Process attribution is not yet available; Process and PID are shown as Unknown. "
+               "Even when attribution is available, a shared resolver such as systemd-resolved "
+               "may appear instead of the original application. Short-lived sockets and encrypted "
+               "DNS can also limit visibility. Uncertain results must not be guessed.\n\n"
+               "Capture is off by default and requires the separately installed DNS capture "
+               "helper and administrator authorization. History is held in memory and is only "
+               "saved if you explicitly export it."));
+    });
     connect(helper, &QProcess::readyReadStandardOutput, this, &MainWindow::readHelper);
     helperTimeout->setSingleShot(true);
     connect(helperTimeout, &QTimer::timeout, this, [this] {
@@ -863,8 +882,8 @@ void MainWindow::startDnsCapture()
         dnsCaptureFailed(tr("Select a specific network interface."));
         return;
     }
-    if (QMessageBox::question(this, tr("Start DNS Peep"),
-            tr("DNS Peep will inspect plaintext UDP and TCP port 53 traffic on %1. "
+    if (QMessageBox::question(this, tr("Start DNS History"),
+            tr("DNS History will inspect plaintext UDP and TCP port 53 traffic on %1. "
                "Names and answers may reveal browsing activity. Capture is local only, "
                "in memory, and encrypted DNS cannot be decrypted.\n\nContinue?")
                 .arg(dnsInterface->currentText())) != QMessageBox::Yes) {
@@ -901,6 +920,15 @@ void MainWindow::stopDnsCapture()
         }
     }
     dnsStatus->setText(tr("Capture stopped. No DNS packets are recorded."));
+    updateDnsControls();
+}
+
+void MainWindow::updateDnsControls()
+{
+    const bool running = dnsCapture->state() != QProcess::NotRunning;
+    dnsInterface->setEnabled(dnsInterface->count() > 1 && !running);
+    dnsStart->setEnabled(running ||
+                         (dnsCaptureAvailable && !dnsInterface->currentData().toString().isEmpty()));
 }
 
 void MainWindow::dnsCaptureFailed(const QString &message)
@@ -952,8 +980,8 @@ void MainWindow::installDnsCapture()
         if (status == QProcess::NormalExit && code == 0 &&
             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false)) {
-            dnsInterface->setEnabled(dnsInterface->count() > 1);
-            dnsStart->setEnabled(dnsInterface->isEnabled());
+            dnsCaptureAvailable = true;
+            updateDnsControls();
             dnsStatus->setText(tr("DNS capture helper installed. Select an interface and start capture."));
             QMessageBox::information(this, tr("DNS capture helper installed"),
                                      tr("Installation complete. DNS capture requires a separate authorization."));
@@ -1031,7 +1059,9 @@ void MainWindow::readDnsCapture()
             new QStandardItem(object.value("server").toString()),
             new QStandardItem(object.value("name").toString()),
             new QStandardItem(typeName),
-            new QStandardItem(object.value("result").toString())
+            new QStandardItem(object.value("result").toString()),
+            new QStandardItem(tr("Unknown")),
+            new QStandardItem(tr("Unknown"))
         });
     }
 }
@@ -1049,10 +1079,10 @@ void MainWindow::clearDnsData()
 void MainWindow::exportDnsData()
 {
     if (dnsProxy->rowCount() == 0) {
-        QMessageBox::information(this, tr("Nothing to export"), tr("There are no DNS Peep rows to export."));
+        QMessageBox::information(this, tr("Nothing to export"), tr("There are no DNS History rows to export."));
         return;
     }
-    const QString name = QFileDialog::getSaveFileName(this, tr("Export DNS Peep"),
+    const QString name = QFileDialog::getSaveFileName(this, tr("Export DNS History"),
                                                        QString(), tr("CSV files (*.csv);;Text files (*.txt)"));
     if (name.isEmpty())
         return;

@@ -21,6 +21,7 @@
 #include <QPushButton>
 #include <QComboBox>
 #include <QLabel>
+#include <QNetworkInterface>
 #include <QTimer>
 #include <QtTest>
 #include <arpa/inet.h>
@@ -72,12 +73,50 @@ private slots:
         auto *status = window.findChild<QLabel *>(QStringLiteral("dnsPeepStatus"));
         QVERIFY(tabs && table && filter && interface && start && clear && exportButton && status);
         QVERIFY(tabs->count() >= 2);
-        QCOMPARE(tabs->tabText(tabs->count() - 1), QStringLiteral("DNS Peep"));
+        QCOMPARE(tabs->tabText(tabs->count() - 1), QStringLiteral("DNS History"));
         QVERIFY(table->isSortingEnabled());
-        QVERIFY(table->model()->columnCount() == 7);
+        QCOMPARE(table->model()->columnCount(), 9);
+        QCOMPARE(table->model()->headerData(7, Qt::Horizontal).toString(), QStringLiteral("Process"));
+        QCOMPARE(table->model()->headerData(8, Qt::Horizontal).toString(), QStringLiteral("PID"));
         QCOMPARE(filter->text(), QString());
         QCOMPARE(start->isChecked(), false);
-        QCOMPARE(status->text(), QStringLiteral("Capture stopped. No DNS packets are recorded."));
+        QVERIFY(status->text().contains(QStringLiteral("interface"), Qt::CaseInsensitive) ||
+                status->text().contains(QStringLiteral("Capture stopped")));
+        if (interface->count() > 1) {
+            QVERIFY(interface->isEnabled());
+            interface->setCurrentIndex(1);
+            QVERIFY(!interface->currentData().toString().isEmpty());
+            QVERIFY(start->isEnabled() || status->text().contains(QStringLiteral("Install")));
+        } else {
+            QVERIFY(!interface->isEnabled());
+        }
+        for (const auto &networkInterface : QNetworkInterface::allInterfaces()) {
+            if ((networkInterface.flags() & QNetworkInterface::IsUp) &&
+                (networkInterface.flags() & QNetworkInterface::IsLoopBack))
+                QVERIFY(interface->findData(networkInterface.name()) >= 0);
+        }
+
+        interface->setCurrentIndex(0);
+        QVERIFY(!start->isEnabled());
+    }
+
+    void dnsHistoryHelpExplainsAttributionLimits()
+    {
+        MainWindow window;
+        auto *action = window.findChild<QAction *>(QStringLiteral("dnsHistoryHelp"));
+        QVERIFY(action);
+        bool seen = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            seen = dialog->text().contains(QStringLiteral("systemd-resolved")) &&
+                   dialog->text().contains(QStringLiteral("not yet available")) &&
+                   dialog->text().contains(QStringLiteral("Unknown"));
+            dialog->accept();
+        });
+        action->trigger();
+        QVERIFY(seen);
     }
 
     void csvEscapesUntrustedText()

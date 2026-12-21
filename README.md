@@ -16,7 +16,7 @@ Enable **Edit > Resolve host names** to perform reverse DNS lookups and show
 the Remote Host column. Lookups contact the configured resolver; the optional
 Local Host column can be enabled under **View > Columns**.
 
-DNS Peep is opt-in and captures plaintext UDP/TCP port 53 traffic only on a
+DNS History is opt-in and captures plaintext UDP/TCP port 53 traffic only on a
 user-selected interface. The GUI never requests root privileges directly:
 installing the separate helper and starting capture each use their own polkit
 authorization. Capture is kept in memory (4096 rows), and encrypted DNS cannot
@@ -93,14 +93,18 @@ the helper is separate from authorizing process inspection. The installer is
 temporarily copied to `/tmp` so that polkit can access it even when the
 AppImage is mounted using FUSE; `/tmp` must allow executable files.
 
-## Optional DNS Peep capture
+## Optional DNS History capture
 
 The AppImage includes a separate DNS capture helper. Choose **Edit > Install
 DNS capture helper...** to install it in `/usr/local/libexec` and add a
-separate polkit action. Opening the **DNS Peep** tab and starting capture is
+separate polkit action. Opening the **DNS History** tab and starting capture is
 always opt-in, and each capture run requests administrator authorization.
 Only the selected interface is captured; the helper permanently drops root,
 groups and capabilities before processing packets.
+Select the loopback interface to observe queries to a local DNS stub. Process
+attribution and the optional eBPF helper are not yet implemented; Process and
+PID are shown as Unknown. Shared resolvers can obscure the original application,
+and short-lived sockets and encrypted DNS limit visibility.
 
 For native builds, the helper can instead be installed with CMake. Configure
 the final prefix before building and install as root:

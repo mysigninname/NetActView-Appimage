@@ -92,6 +92,7 @@ private:
     void exportDnsData();
     void clearDnsData();
     void updateDnsFilter();
+    void updateDnsControls();
 
     QStandardItemModel *model;
     QSortFilterProxyModel *proxy;
@@ -136,6 +137,7 @@ private:
     bool helperReady = false;
     bool helperPending = false;
     bool dnsReady = false;
+    bool dnsCaptureAvailable = false;
     QByteArray dnsOutput;
     QString helperWarning;
     QHash<QString, QString> hostnames;
