@@ -1,3 +1,0 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-#pragma once
-static const char dnsAttributionPolicy[] = R"POLICY(@NETACTVIEW_DNS_ATTRIBUTION_POLICY_XML@)POLICY";

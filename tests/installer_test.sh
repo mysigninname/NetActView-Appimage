@@ -1,34 +1,58 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run only in a disposable container: this tests the real system install paths.
-if [ "$#" -lt 2 ] || [ $(( $# % 2 )) -ne 0 ]; then
-    echo "Usage: installer_test.sh HELPER POLICY [HELPER POLICY ...]" >&2
+if [ "$#" -ne 4 ]; then
+    echo "Usage: installer_test.sh CONNECTION_HELPER CONNECTION_POLICY DNS_HISTORY DNS_POLICY" >&2
     exit 2
 fi
 
-while [ "$#" -gt 0 ]; do
-    helper=$1
-    policy=$2
-    shift 2
-    helper_name=$(basename "$helper")
-    policy_name=$(basename "$policy")
-    destination="/usr/local/libexec/$helper_name"
-    installed_policy="/usr/share/polkit-1/actions/$policy_name"
-    test ! -e "$destination"
-    test ! -e "$installed_policy"
-    PKEXEC_UID=1000 "$helper" --install
-    cmp "$helper" "$destination"
-    cmp "$policy" "$installed_policy"
-    test "$(stat -c '%u:%g:%a' "$destination")" = 0:0:755
-    test "$(stat -c '%u:%g:%a' "$installed_policy")" = 0:0:644
-    rm "$installed_policy"
-    ln -s /etc/passwd "$installed_policy"
-    if PKEXEC_UID=1000 "$helper" --install 2>/tmp/netactview-install-error; then
-        echo "Installer accepted a symlink destination: $installed_policy" >&2
-        exit 1
-    fi
-    grep -q "Refusing to replace untrusted file" /tmp/netactview-install-error
-    rm "$installed_policy"
+connection_helper=$1
+connection_policy=$2
+dns_history=$3
+dns_policy=$4
+installed_connection=/usr/local/libexec/netactview-helper
+installed_dns=/usr/local/libexec/netactview-dns-history
+installed_connection_policy=/usr/share/polkit-1/actions/org.netactview.inspect.policy
+installed_dns_policy=/usr/share/polkit-1/actions/org.netactview.dns-capture.policy
+old_dns_capture=/usr/local/libexec/netactview-dns-capture
+old_dns_attribution=/usr/local/libexec/netactview-dns-attribution
+old_dns_policy=/usr/share/polkit-1/actions/org.netactview.dns-attribution.policy
+
+for path in "$installed_connection" "$installed_dns" "$installed_connection_policy" "$installed_dns_policy" \
+            "$old_dns_capture" "$old_dns_attribution" "$old_dns_policy"; do
+    test ! -e "$path"
 done
-echo "Installer checks passed."
+
+if env -u PKEXEC_UID "$dns_history" --install-all 2>/tmp/netactview-install-error; then
+    echo "Installer accepted an unauthenticated invocation." >&2
+    exit 1
+fi
+grep -q "authorized with pkexec" /tmp/netactview-install-error
+
+mkdir -p /usr/local/libexec /usr/share/polkit-1/actions
+printf 'obsolete capture helper' >"$old_dns_capture"
+printf 'obsolete attribution helper' >"$old_dns_attribution"
+printf 'obsolete attribution policy' >"$old_dns_policy"
+chmod 755 "$old_dns_capture" "$old_dns_attribution"
+
+PKEXEC_UID=1000 "$dns_history" --install-all
+cmp "$connection_helper" "$installed_connection"
+cmp "$dns_history" "$installed_dns"
+cmp "$connection_policy" "$installed_connection_policy"
+cmp "$dns_policy" "$installed_dns_policy"
+test "$(stat -c '%u:%g:%a' "$installed_connection")" = 0:0:755
+test "$(stat -c '%u:%g:%a' "$installed_dns")" = 0:0:755
+test "$(stat -c '%u:%g:%a' "$installed_connection_policy")" = 0:0:644
+test "$(stat -c '%u:%g:%a' "$installed_dns_policy")" = 0:0:644
+for path in "$old_dns_capture" "$old_dns_attribution" "$old_dns_policy"; do
+    test ! -e "$path"
+done
+
+rm -- "$installed_connection_policy"
+ln -s /etc/passwd "$installed_connection_policy"
+if PKEXEC_UID=1000 "$dns_history" --install-all 2>/tmp/netactview-install-error; then
+    echo "Installer accepted a symlink policy destination." >&2
+    exit 1
+fi
+grep -q "Refusing to replace untrusted file" /tmp/netactview-install-error
+echo "Combined installer checks passed."

@@ -34,7 +34,7 @@ trap cleanup EXIT
     fi
     grep -Fxq "X-AppImage-Version=$version" squashfs-root/netactview-qt.desktop
     [[ $(grep -c '^X-AppImage-Version=' squashfs-root/netactview-qt.desktop) -eq 1 ]]
-    [[ -x squashfs-root/shared/libexec/netactview-dns-attribution ]]
+    [[ -x squashfs-root/shared/libexec/netactview-dns-history ]]
     for library in libwayland-client.so.0 libwayland-cursor.so.0 libwayland-egl.so.1; do
         [[ ! -e "squashfs-root/shared/lib/$library" ]]
     done

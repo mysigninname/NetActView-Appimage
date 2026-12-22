@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "dns_attribution_blob.h"
+#include "dns_attribution.h"
 #include "dns_message.h"
 #include "dns_packet.h"
 
@@ -7,26 +8,15 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <cerrno>
-#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
-#include <fcntl.h>
-#include <grp.h>
-#include <linux/capability.h>
 #include <memory>
-#include <poll.h>
-#include <pwd.h>
 #include <string>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
-
-void installHelper();
 
 namespace {
 struct AttributionEvent {
@@ -94,115 +84,66 @@ int ringCallback(void *, void *data, size_t size)
         ",\"class\":" + std::to_string(message->recordClass) + "}") ? 0 : -EIO;
 }
 
-int trace()
-{
-    const char *invoker = std::getenv("PKEXEC_UID");
-    if (geteuid() != 0 || !invoker) {
-        std::fputs("DNS attribution must be started by pkexec.\n", stderr);
-        return 1;
-    }
-    char *end = nullptr;
-    errno = 0;
-    const unsigned long uid = std::strtoul(invoker, &end, 10);
-    if (errno || end == invoker || *end || uid == 0 || uid > UINT_MAX) {
-        std::fputs("Invalid invoking user.\n", stderr);
-        return 1;
-    }
-    struct stat input{}, output{}, netns{};
-    if (fstat(STDIN_FILENO, &input) || fstat(STDOUT_FILENO, &output) ||
-        !S_ISFIFO(input.st_mode) || !S_ISFIFO(output.st_mode) ||
-        stat("/proc/self/ns/net", &netns) || !netns.st_ino || netns.st_ino > UINT32_MAX) {
-        std::fputs("DNS attribution requires controller pipes and a network namespace.\n", stderr);
-        return 1;
-    }
-    const passwd *account = getpwuid(static_cast<uid_t>(uid));
-    if (!account || account->pw_uid != uid) {
-        std::fputs("Cannot determine invoking user.\n", stderr);
-        return 1;
-    }
-    const gid_t group = account->pw_gid;
+}
 
-    std::unique_ptr<bpf_object, decltype(&bpf_object__close)> object(
-        bpf_object__open_mem(dnsAttributionBpfObject, dnsAttributionBpfObjectSize, nullptr),
-        bpf_object__close);
-    if (!object || bpf_object__load(object.get())) {
-        std::fputs("Cannot load DNS attribution eBPF programs. Kernel BTF and tracing support are required.\n", stderr);
-        return 1;
+class DnsAttribution {
+public:
+    using Link = std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>;
+    std::unique_ptr<bpf_object, decltype(&bpf_object__close)> object{nullptr, bpf_object__close};
+    std::vector<Link> links;
+    std::unique_ptr<ring_buffer, decltype(&ring_buffer__free)> ring{nullptr, ring_buffer__free};
+};
+
+void DnsAttributionDeleter::operator()(DnsAttribution *attribution) const
+{
+    delete attribution;
+}
+
+DnsAttributionHandle openDnsAttribution(std::string &error)
+{
+    struct stat netns{};
+    if (stat("/proc/self/ns/net", &netns) || !netns.st_ino || netns.st_ino > UINT32_MAX) {
+        error = "Cannot determine the DNS attribution network namespace.";
+        return {};
     }
-    const int config = bpf_object__find_map_fd_by_name(object.get(), "capture_netns");
+    DnsAttributionHandle attribution(new DnsAttribution);
+    attribution->object.reset(bpf_object__open_mem(dnsAttributionBpfObject, dnsAttributionBpfObjectSize, nullptr));
+    auto *object = attribution->object.get();
+    if (!object || bpf_object__load(object)) {
+        error = "Cannot load DNS attribution eBPF programs. Kernel BTF and tracing support are required.";
+        return {};
+    }
+    const int config = bpf_object__find_map_fd_by_name(object, "capture_netns");
     const uint32_t zero = 0, namespaceId = netns.st_ino;
     if (config < 0 || bpf_map_update_elem(config, &zero, &namespaceId, BPF_ANY)) {
-        std::fputs("Cannot configure the eBPF network namespace filter.\n", stderr);
-        return 1;
+        error = "Cannot configure the eBPF network namespace filter.";
+        return {};
     }
-    using Link = std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>;
-    std::vector<Link> links;
     bpf_program *program;
-    bpf_object__for_each_program(program, object.get()) {
-        Link link(bpf_program__attach_trace(program), bpf_link__destroy);
+    bpf_object__for_each_program(program, object) {
+        DnsAttribution::Link link(bpf_program__attach_trace(program), bpf_link__destroy);
         if (!link) {
-            std::fprintf(stderr, "Cannot attach %s: %s\n", bpf_program__name(program), std::strerror(errno));
-            return 1;
+            error = std::string("Cannot attach ") + bpf_program__name(program) + ": " + std::strerror(errno);
+            return {};
         }
-        links.push_back(std::move(link));
+        attribution->links.push_back(std::move(link));
     }
-    const int events = bpf_object__find_map_fd_by_name(object.get(), "events");
-    std::unique_ptr<ring_buffer, decltype(&ring_buffer__free)> ring(
-        events >= 0 ? ring_buffer__new(events, ringCallback, nullptr, nullptr) : nullptr, ring_buffer__free);
-    if (!ring) {
-        std::fputs("Cannot open the eBPF event ring.\n", stderr);
-        return 1;
+    const int events = bpf_object__find_map_fd_by_name(object, "events");
+    if (events >= 0)
+        attribution->ring.reset(ring_buffer__new(events, ringCallback, nullptr, nullptr));
+    if (!attribution->ring || dnsAttributionFd(*attribution) < 0) {
+        error = "Cannot open the eBPF event ring.";
+        return {};
     }
-
-    __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
-    __user_cap_data_struct caps[2]{};
-    if (setgroups(0, nullptr) || setresgid(group, group, group) ||
-        setresuid(uid, uid, uid) || syscall(SYS_capset, &header, caps) ||
-        prctl(PR_SET_DUMPABLE, 0) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
-        getgroups(0, nullptr) != 0) {
-        std::fprintf(stderr, "Cannot drop eBPF helper privileges: %s\n", std::strerror(errno));
-        return 1;
-    }
-    const int flags = fcntl(STDOUT_FILENO, F_GETFL);
-    if (flags < 0 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) < 0 ||
-        !writeLine("{\"ready\":true}")) {
-        std::fputs("Cannot send eBPF readiness to the controller.\n", stderr);
-        return 1;
-    }
-    pollfd descriptors[]{{ring_buffer__epoll_fd(ring.get()), POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
-    for (;;) {
-        if (poll(descriptors, 2, -1) < 0) {
-            if (errno == EINTR) continue;
-            std::fprintf(stderr, "eBPF poll failed: %s\n", std::strerror(errno));
-            return 1;
-        }
-        if (descriptors[1].revents) return 0;
-        if (descriptors[0].revents != POLLIN || ring_buffer__consume(ring.get()) < 0) {
-            std::fputs("Cannot consume or forward eBPF events.\n", stderr);
-            return 1;
-        }
-    }
-}
+    return attribution;
 }
 
-int main(int argc, char **argv)
+int dnsAttributionFd(const DnsAttribution &attribution)
 {
-    if (argc == 2 && std::strcmp(argv[1], "--install") == 0) {
-        if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) {
-            std::fputs("Installation must be authorized with pkexec.\n", stderr);
-            return 1;
-        }
-        try {
-            installHelper();
-            return 0;
-        } catch (const std::exception &error) {
-            std::fprintf(stderr, "DNS attribution installation failed: %s\n", error.what());
-            return 1;
-        }
-    }
-    if (argc != 2 || std::strcmp(argv[1], "--trace") != 0) {
-        std::fputs("Usage: netactview-dns-attribution --trace\n", stderr);
-        return 1;
-    }
-    return trace();
+    return ring_buffer__epoll_fd(attribution.ring.get());
+}
+
+bool consumeDnsAttribution(DnsAttribution &attribution)
+{
+    return ring_buffer__poll(attribution.ring.get(), 0) >= 0;
 }

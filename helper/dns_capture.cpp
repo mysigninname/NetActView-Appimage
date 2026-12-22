@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "dns_pipeline.h"
+#include "dns_attribution.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -26,6 +27,7 @@
 #include <unistd.h>
 
 void installHelper();
+void installAllHelpers();
 
 namespace {
 std::string jsonString(const std::string &text)
@@ -112,7 +114,7 @@ bool localAddresses(const char *interfaceName, unsigned index,
     return true;
 }
 
-int capture(const char *interfaceName)
+int capture(const char *interfaceName, bool withAttribution)
 {
     if (std::strlen(interfaceName) == 0 || std::strlen(interfaceName) >= IF_NAMESIZE ||
         std::strcmp(interfaceName, "any") == 0) {
@@ -126,8 +128,9 @@ int capture(const char *interfaceName)
     }
     char *end = nullptr;
     errno = 0;
-    const unsigned long invokingUid = std::strtoul(std::getenv("PKEXEC_UID"), &end, 10);
-    if (errno || !end || *end || invokingUid == 0 || invokingUid > UINT_MAX) {
+    const char *invoker = std::getenv("PKEXEC_UID");
+    const unsigned long invokingUid = std::strtoul(invoker, &end, 10);
+    if (errno || end == invoker || *end || invokingUid == 0 || invokingUid > UINT_MAX) {
         std::fputs("Invalid invoking user.\n", stderr);
         return 1;
     }
@@ -157,6 +160,10 @@ int capture(const char *interfaceName)
         close(fd);
         return 1;
     }
+    std::string attributionError;
+    DnsAttributionHandle attribution;
+    if (withAttribution)
+        attribution = openDnsAttribution(attributionError);
     __user_cap_header_struct capHeader{_LINUX_CAPABILITY_VERSION_3, 0};
     __user_cap_data_struct caps[2]{};
     uid_t realUid, effectiveUid, savedUid;
@@ -165,6 +172,7 @@ int capture(const char *interfaceName)
         setresuid(static_cast<uid_t>(invokingUid), static_cast<uid_t>(invokingUid),
                   static_cast<uid_t>(invokingUid)) != 0 ||
         syscall(SYS_capset, &capHeader, caps) != 0 ||
+        prctl(PR_SET_DUMPABLE, 0) != 0 ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
         getresuid(&realUid, &effectiveUid, &savedUid) != 0 ||
         getresgid(&realGid, &effectiveGid, &savedGid) != 0 ||
@@ -191,15 +199,21 @@ int capture(const char *interfaceName)
         close(fd);
         return 1;
     }
-    if (!sendLine("{\"ready\":true}")) { close(fd); return 1; }
+    if (!sendLine(attribution ? "{\"ready\":true,\"attributionReady\":true}" : "{\"ready\":true}") ||
+        (!attributionError.empty() &&
+         !sendLine("{\"attributionError\":" + jsonString(attributionError) + "}"))) {
+        close(fd);
+        return 1;
+    }
     dns::Pipeline pipeline;
     auto refresh = dns::Tracker::Clock::now();
     unsigned long long warnings = 0;
     std::string firstWarning;
-    pollfd descriptors[]{{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+    pollfd descriptors[]{{fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0},
+                         {attribution ? dnsAttributionFd(*attribution) : -1, POLLIN, 0}};
     uint8_t bytes[65536];
     for (;;) {
-        const int ready = poll(descriptors, 2, 500);
+        const int ready = poll(descriptors, 3, 500);
         if (ready < 0) {
             if (errno == EINTR) continue;
             std::fprintf(stderr, "Capture poll failed: %s\n", std::strerror(errno));
@@ -207,6 +221,15 @@ int capture(const char *interfaceName)
             return 1;
         }
         if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) break;
+        if (attribution && descriptors[2].revents &&
+            (descriptors[2].revents != POLLIN || !consumeDnsAttribution(*attribution))) {
+            attribution.reset();
+            descriptors[2].fd = -1;
+            if (!sendLine("{\"attributionError\":\"Cannot consume or forward eBPF events.\"}")) {
+                close(fd);
+                return 1;
+            }
+        }
         if (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             std::fputs("Capture socket failed.\n", stderr);
             close(fd);
@@ -290,6 +313,10 @@ int capture(const char *interfaceName)
 int main(int argc, char **argv)
 {
     if (argc == 2 && std::strcmp(argv[1], "--install") == 0) {
+        if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) {
+            std::fputs("Installation must be authorized with pkexec.\n", stderr);
+            return 1;
+        }
         try {
             installHelper();
             return 0;
@@ -298,13 +325,27 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    if (argc == 2 && std::strcmp(argv[1], "--install-all") == 0) {
+        if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) {
+            std::fputs("Installation must be authorized with pkexec.\n", stderr);
+            return 1;
+        }
+        try {
+            installAllHelpers();
+            return 0;
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "Helper installation failed: %s\n", error.what());
+            return 1;
+        }
+    }
     if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) {
         std::fputs("DNS capture must be started by pkexec.\n", stderr);
         return 1;
     }
-    if (argc != 3 || std::strcmp(argv[1], "--capture") != 0) {
-        std::fputs("Usage: netactview-dns-capture --capture INTERFACE\n", stderr);
+    const bool withAttribution = argc == 4 && std::strcmp(argv[3], "--with-attribution") == 0;
+    if ((argc != 3 && !withAttribution) || std::strcmp(argv[1], "--capture") != 0) {
+        std::fputs("Usage: netactview-dns-history --capture INTERFACE [--with-attribution]\n", stderr);
         return 1;
     }
-    return capture(argv[2]);
+    return capture(argv[2], withAttribution);
 }

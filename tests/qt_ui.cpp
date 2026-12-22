@@ -72,12 +72,15 @@ private slots:
         auto *table = window.findChild<QTableView *>(QStringLiteral("dnsPeepTable"));
         auto *filter = window.findChild<QLineEdit *>(QStringLiteral("dnsPeepFilter"));
         auto *interface = window.findChild<QComboBox *>(QStringLiteral("dnsPeepInterface"));
+        auto *installHelpers = window.findChild<QAction *>(QStringLiteral("installPrivilegedHelper"));
         auto *start = window.findChild<QPushButton *>(QStringLiteral("dnsPeepStart"));
         auto *attribution = window.findChild<QCheckBox *>(QStringLiteral("dnsPeepAttribution"));
         auto *clear = window.findChild<QPushButton *>(QStringLiteral("dnsPeepClear"));
         auto *exportButton = window.findChild<QPushButton *>(QStringLiteral("dnsPeepExport"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("dnsPeepStatus"));
-        QVERIFY(tabs && table && filter && interface && start && attribution && clear && exportButton && status);
+        QVERIFY(tabs && table && filter && interface && installHelpers && start && attribution && clear &&
+                exportButton && status);
+        QVERIFY(!window.findChild<QPushButton *>(QStringLiteral("dnsHistorySetup")));
         QVERIFY(tabs->count() >= 2);
         QCOMPARE(tabs->tabText(tabs->count() - 1), QStringLiteral("DNS History"));
         QVERIFY(table->isSortingEnabled());
@@ -87,7 +90,8 @@ private slots:
         QCOMPARE(filter->text(), QString());
         QCOMPARE(start->isChecked(), false);
         QVERIFY(status->text().contains(QStringLiteral("interface"), Qt::CaseInsensitive) ||
-                status->text().contains(QStringLiteral("Capture stopped")));
+                status->text().contains(QStringLiteral("Capture stopped")) ||
+                status->text().contains(QStringLiteral("Install or update")));
         if (interface->count() > 1) {
             QVERIFY(interface->isEnabled());
             interface->setCurrentIndex(1);
@@ -118,7 +122,9 @@ private slots:
                 return;
             seen = dialog->text().contains(QStringLiteral("systemd-resolved")) &&
                    dialog->text().contains(QStringLiteral("TCP queries are not attributed")) &&
-                   dialog->text().contains(QStringLiteral("Unknown"));
+                   dialog->text().contains(QStringLiteral("Unknown")) &&
+                   dialog->text().contains(QStringLiteral("Install or update privileged helpers")) &&
+                   dialog->text().contains(QStringLiteral("separately authorized"));
             dialog->accept();
         });
         action->trigger();
@@ -207,15 +213,15 @@ private slots:
         QVERIFY(!error.isEmpty());
     }
 
-    void installsBundledHelperWithPolkit()
+    void installsAllBundledHelpersWithPolkit()
     {
-        const QString helperPath = qEnvironmentVariable("NETACTVIEW_TEST_INSTALL_HELPER");
+        const QString helperPath = qEnvironmentVariable("NETACTVIEW_TEST_INSTALL_DNS_HISTORY");
         if (helperPath.isEmpty())
             QSKIP("No separately configured polkit installation test");
         QTemporaryDir appDir;
         QVERIFY(appDir.isValid());
         QVERIFY(QDir().mkpath(appDir.filePath(QStringLiteral("shared/libexec"))));
-        QVERIFY(QFile::copy(helperPath, appDir.filePath(QStringLiteral("shared/libexec/netactview-helper"))));
+        QVERIFY(QFile::copy(helperPath, appDir.filePath(QStringLiteral("shared/libexec/netactview-dns-history"))));
         const QByteArray oldSharunDir = qgetenv("SHARUN_DIR");
         const bool hadSharunDir = qEnvironmentVariableIsSet("SHARUN_DIR");
         struct RestoreEnv {

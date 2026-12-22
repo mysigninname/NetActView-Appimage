@@ -41,8 +41,7 @@ jobs:
         run: |
           version=$(cat build/version.txt)
           python3 tools/build-appimage.py --binary build/netactview-qt --helper build/netactview-helper \
-            --dns-capture build/netactview-dns-capture \
-            --dns-attribution build/netactview-dns-attribution \
+            --dns-history build/netactview-dns-history \
             --sharun packaging-tools/sharun --runtime packaging-tools/uruntime \
             --work-dir appimage-work
           echo "filename=NetactView-${version}-x86_64.AppImage" >> "$GITHUB_OUTPUT"
@@ -51,8 +50,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/tests/installer_test.sh:/test.sh:ro" \
             ubuntu:22.04 bash /test.sh /build/netactview-helper /build/org.netactview.inspect.policy \
-              /build/netactview-dns-capture /build/org.netactview.dns-capture.policy \
-              /build/netactview-dns-attribution /build/org.netactview.dns-attribution.policy
+              /build/netactview-dns-history /build/org.netactview.dns-capture.policy
       - name: Test without host Qt in a clean Ubuntu container
         env:
           IMAGE_NAME: ${{ steps.appimage.outputs.filename }}

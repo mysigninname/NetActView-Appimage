@@ -83,7 +83,6 @@ private:
     void renderSnapshot();
     void copySelected(QTableView *view);
     void startHelper();
-    void installHelper();
     void stopHelper();
     void readHelper();
     void requestHelperSnapshot();
@@ -96,13 +95,10 @@ private:
     void addConnectionFilterActions(QMenu &menu, const QModelIndex &index);
     void updateFilter();
     void startDnsCapture();
-    void startDnsAttribution();
-    void launchDnsCapture();
     void stopDnsCapture();
-    void installDnsCapture();
-    void installDnsAttribution();
+    void installHelpers();
     void readDnsCapture();
-    void readDnsAttribution();
+    void readDnsAttribution(const QJsonObject &object);
     void dnsCaptureFailed(const QString &message);
     void dnsAttributionFailed(const QString &message);
     void exportDnsData();
@@ -111,7 +107,6 @@ private:
     void updateDnsControls();
     void attributeDnsRows(const QString &key);
     void pruneDnsAttributionEvents();
-    void stopDnsAttribution();
 
     QStandardItemModel *model;
     QSortFilterProxyModel *proxy;
@@ -124,7 +119,6 @@ private:
     ConnectionSnapshot lastSnapshot;
     QProcess *helper;
     QProcess *dnsCapture;
-    QProcess *dnsAttributionProcess;
     QTimer dnsAttributionExpiryTimer;
     QTabWidget *tabs;
     QStandardItemModel *dnsModel;
@@ -160,15 +154,12 @@ private:
     bool helperPending = false;
     bool dnsReady = false;
     bool dnsCaptureAvailable = false;
-    bool dnsAttributionAvailable = false;
     bool dnsAttributionReady = false;
-    bool dnsCaptureLaunched = false;
     bool stoppingDnsCapture = false;
     QByteArray dnsOutput;
-    QByteArray dnsAttributionOutput;
     QHash<QString, QVector<DnsAttributionCandidate>> dnsAttributionEvents;
     QString helperWarning;
-    QString dnsAttributionWarning;
+    QString dnsCaptureError;
     QHash<QString, QString> hostnames;
     QHash<QString, int> hostnameRequests;
     int hostnameFailures = 0;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#ifdef DNS_ATTRIBUTION_BUILD
-#include "dns_attribution_policy.h"
-#elif defined(DNS_CAPTURE_BUILD)
+#ifdef DNS_CAPTURE_BUILD
 #include "dns_policy.h"
+#include "policy.h"
+#include "netactview_connection_helper.h"
 #else
 #include "policy.h"
 #endif
@@ -109,6 +109,22 @@ void installFile(const std::string &path, mode_t mode, Writer writer)
         throw;
     }
 }
+
+void removeInstalledFile(const std::string &path)
+{
+    const Descriptor parent(openParent(path));
+    const std::string name = path.substr(path.rfind('/') + 1);
+    struct stat existing{};
+    if (fstatat(parent.get(), name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno == ENOENT) return;
+        fail("Cannot inspect " + path);
+    }
+    if (!S_ISREG(existing.st_mode) || existing.st_uid != 0 ||
+        (existing.st_mode & (S_IWGRP | S_IWOTH)))
+        throw std::runtime_error("Refusing to remove untrusted file: " + path);
+    if (unlinkat(parent.get(), name.c_str(), 0) < 0 || fsync(parent.get()) < 0)
+        fail("Cannot remove " + path);
+}
 }
 
 void installHelper()
@@ -139,3 +155,20 @@ void installHelper()
 #endif
     });
 }
+
+#ifdef DNS_CAPTURE_BUILD
+void installAllHelpers()
+{
+    installHelper();
+    installFile(NETACTVIEW_CONNECTION_HELPER_PATH, 0755, [](int output) {
+        writeAll(output, reinterpret_cast<const char *>(netactviewConnectionHelper),
+                 netactviewConnectionHelperSize);
+    });
+    installFile(NETACTVIEW_CONNECTION_POLICY_PATH, 0644, [](int output) {
+        writeAll(output, helperPolicy, sizeof helperPolicy - 1);
+    });
+    removeInstalledFile(NETACTVIEW_OLD_DNS_CAPTURE_PATH);
+    removeInstalledFile(NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH);
+    removeInstalledFile(NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH);
+}
+#endif

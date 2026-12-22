@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 
 def main():
@@ -23,7 +24,7 @@ def main():
 
     helper = sys.argv[1]
     process = subprocess.Popen(
-        [helper, "--trace"],
+        [helper, "--capture", "lo", "--with-attribution"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -36,8 +37,14 @@ def main():
         if not ready:
             raise RuntimeError("The helper did not report readiness within 10 seconds.")
         response = json.loads(process.stdout.readline())
-        if response.get("ready") is not True:
+        if response.get("ready") is not True or response.get("attributionReady") is not True:
             raise RuntimeError(f"Unexpected helper startup response: {response!r}")
+        with open(f"/proc/{process.pid}/status", encoding="ascii") as status_file:
+            status = dict(line.rstrip().split(":", 1) for line in status_file if ":" in line)
+        if [int(value) for value in status["Uid"].split()] != [account.pw_uid] * 4:
+            raise RuntimeError(f"Capture helper did not drop user privileges: {status['Uid']!r}")
+        if any(int(status[key].strip(), 16) for key in ("CapEff", "CapPrm", "CapInh")):
+            raise RuntimeError("Capture helper retained Linux capabilities.")
 
         allowed_cpus = sorted(os.sched_getaffinity(0))
         os.sched_setaffinity(0, {allowed_cpus[-1]})
@@ -47,10 +54,19 @@ def main():
             dns_socket.sendto(query, ("::1", 53))
             first_port = dns_socket.getsockname()[1]
 
-        ready, _, _ = select.select([process.stdout], [], [], 3)
-        if not ready:
+        def read_attribution(timeout):
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    return None
+                candidate = json.loads(process.stdout.readline())
+                if candidate.get("attribution") is True:
+                    return candidate
+
+        event = read_attribution(3)
+        if event is None:
             raise RuntimeError("No process-attribution event was received for the DNS query.")
-        event = json.loads(process.stdout.readline())
         with open("/proc/self/comm", encoding="ascii") as comm_file:
             expected_process = comm_file.read().strip()
         expected = {
@@ -92,10 +108,9 @@ def main():
         thread.join(timeout=3)
         if thread.is_alive() or failures:
             raise RuntimeError(f"Threaded sender failed: {failures!r}")
-        ready, _, _ = select.select([process.stdout], [], [], 3)
-        if not ready:
+        threaded_event = read_attribution(3)
+        if threaded_event is None:
             raise RuntimeError("No process-attribution event was received from the sender thread.")
-        threaded_event = json.loads(process.stdout.readline())
         if (threaded_event.get("transport") != "UDP" or threaded_event.get("id") != 0x1234 or
                 threaded_event.get("pid") != event["pid"] or threaded_event.get("process") != expected_process or
                 threaded_event.get("server") != "::1" or

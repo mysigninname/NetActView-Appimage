@@ -17,11 +17,9 @@ the Remote Host column. Lookups contact the configured resolver; the optional
 Local Host column can be enabled under **View > Columns**.
 
 DNS History is opt-in and captures plaintext UDP/TCP port 53 traffic only on a
-user-selected interface. The GUI never requests root privileges directly:
-installing the separate helper and starting capture each use their own polkit
-authorization. Capture is kept in memory (4096 rows), and encrypted DNS cannot
-be decrypted. Use Clear or Export explicitly; DNS history is not saved
-automatically.
+user-selected interface. The GUI never requests root privileges directly.
+Capture is kept in memory (4096 rows), and encrypted DNS cannot be decrypted.
+Use Clear or Export explicitly; DNS history is not saved automatically.
 In DNS History, right-click a row to copy the selected rows or the clicked
 column's values for those rows.
 
@@ -45,9 +43,9 @@ development packages, and the Qt 6 Wayland runtime plugin. On Ubuntu 24.04:
 sudo apt install build-essential cmake pkg-config gettext qt6-base-dev qt6-wayland libglib2.0-dev libgtop2-dev libgl1-mesa-dev
 ```
 
-The optional DNS attribution helper also requires `clang`, `python3`,
-`libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile its embedded eBPF
-program and static helper:
+The DNS History helper and its optional eBPF attribution support also require
+`clang`, `python3`, `libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile the
+embedded eBPF program and static helpers:
 
 ```sh
 sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev
@@ -82,8 +80,7 @@ and Qt 6 platform plugins, then supply the verified executables to the packer:
 
 ```sh
 python3 tools/build-appimage.py --binary build/netactview-qt \
-  --helper build/netactview-helper --dns-capture build/netactview-dns-capture \
-  --dns-attribution build/netactview-dns-attribution \
+  --helper build/netactview-helper --dns-history build/netactview-dns-history \
   --sharun /path/to/sharun-x86_64 --runtime /path/to/uruntime-appimage-squashfs-lite-x86_64 \
   --work-dir appimage-work
 ```
@@ -96,34 +93,29 @@ architecture.
 The AppImage uses the host's Wayland client libraries so they stay ABI-compatible
 with the host's Mesa/EGL drivers.
 
-## Optional privileged process details
+## Privileged helpers and optional process details
 
-The AppImage includes a self-contained helper installer. Choose **Edit >
-Install privileged helper...**, review the destination paths, and approve the
-administrator authentication prompt. Only install it if you trust the
-AppImage. It copies the helper to `/usr/local/libexec/netactview-helper` and
-its policy to `/usr/share/polkit-1/actions/`, owned by root. A polkit
-authentication agent and `/usr/bin/pkexec` are required. Installing or updating
-the helper is separate from authorizing process inspection. The installer is
-temporarily copied to `/tmp` so that polkit can access it even when the
-AppImage is mounted using FUSE; `/tmp` must allow executable files.
+Choose **Edit > Install or update privileged helpers...** and approve once to
+install or update both the Connections helper and the DNS History helper,
+including optional eBPF attribution support and their polkit policies. Only
+proceed if you trust the AppImage. Files are installed root-owned under
+`/usr/local/libexec` and `/usr/share/polkit-1/actions`. A polkit authentication
+agent and `/usr/bin/pkexec` are required. The installer is temporarily copied
+to `/tmp` so polkit can access it even when the AppImage is mounted using FUSE;
+`/tmp` must allow executable files. Upgrading also removes the superseded
+standalone DNS capture and attribution helpers and the old attribution policy.
 
 ## Optional DNS History capture
 
-The AppImage includes a separate DNS capture helper. Choose **Edit > Install
-DNS capture helper...** to install it in `/usr/local/libexec` and add a
-separate polkit action. Opening the **DNS History** tab and starting capture is
-always opt-in, and each capture run requests administrator authorization.
-Only the selected interface is captured; the helper permanently drops root,
-groups and capabilities before processing packets. Select the loopback
-interface to observe queries to a local DNS stub.
+Starting capture in the **DNS History** tab is always opt-in and requests
+administrator authorization for that session. If enabled, eBPF process
+attribution shares that same authorization. Only the selected interface is
+captured; the helper permanently drops root, groups and capabilities before
+processing packets. Select the loopback interface to observe queries to a
+local DNS stub.
 
-Process and PID are **Unknown** unless you separately install the optional
-eBPF helper using **Edit > Install DNS attribution helper...**, then enable
-**Use eBPF process attribution** before starting capture. If upgrading from
-v0.2.1 or earlier, reinstall the DNS capture helper from the new AppImage so it
-provides the source port needed for matching. Enabling attribution requests
-a second administrator authorization. While active, eBPF observes outgoing UDP
+Process and PID are **Unknown** unless you enable **Use eBPF process
+attribution** before starting capture. While active, eBPF observes outgoing UDP
 port 53 packets across interfaces in the local network namespace; DNS History
 only displays packets from the selected interface. Transient events are matched
 in memory by both endpoints, DNS question and timing. Attribution requires
@@ -134,8 +126,15 @@ An application subprocess or a shared resolver such as systemd-resolved can
 appear instead of the parent application. In PID namespaces, a reported PID
 may use the host PID namespace. Encrypted DNS is not visible.
 
-For native builds, the helper can instead be installed with CMake. Configure
-the final prefix before building and install as root:
+Inspecting other users' Connections process details is a separate, optional
+feature. Choose **Edit > Authorize Connections process details...** to request
+authorization; disable it to terminate the helper. It can read other users'
+process names and command lines until disabled or the GUI exits. It returns
+socket-owner details and performs no writes or arbitrary commands. It is not
+setuid. This authorization is independent of DNS capture.
+
+For native builds, configure the final prefix before building and install both
+helpers and their policies as root in one operation:
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DNETACTVIEW_INSTALL_HELPER=ON
@@ -143,15 +142,11 @@ cmake --build build
 sudo cmake --install build
 ```
 
-The helper and policy must be root-owned and installed under root-owned,
-non-writable directories. Choose **Edit > Authorize process details...** to
-request authorization; disable it to terminate the helper. Once authorized,
-the helper can read other users' process names and command lines until disabled
-or the GUI exits. It returns socket-owner details and performs no writes or
-arbitrary commands. It is not setuid. The GUI and helper must be built with the same installation prefix; changing the
-prefix only at install time is not supported. The policy directory defaults to
-`/usr/share/polkit-1/actions` and can be set at configure time using
-`NETACTVIEW_POLKIT_ACTIONS_DIR`.
+The helpers and policies must be root-owned and installed under root-owned,
+non-writable directories. The GUI and helpers must be built with the same
+installation prefix; changing the prefix only at install time is not supported.
+The policy directory defaults to `/usr/share/polkit-1/actions` and can be set
+at configure time using `NETACTVIEW_POLKIT_ACTIONS_DIR`.
 
 The helper has not undergone an independent security audit, and interactive
 authorization on KDE has not been verified. Cross-user access was tested with
