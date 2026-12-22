@@ -18,6 +18,7 @@
 #include <QStandardItemModel>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QDBusConnection>
 #include <QDBusVariant>
 #include <QTableView>
@@ -81,8 +82,8 @@ private slots:
         QVERIFY(tabs && table && filter && interface && installHelpers && start && attribution && clear &&
                 exportButton && status);
         QVERIFY(!window.findChild<QPushButton *>(QStringLiteral("dnsHistorySetup")));
-        QVERIFY(tabs->count() >= 2);
-        QCOMPARE(tabs->tabText(tabs->count() - 1), QStringLiteral("DNS History"));
+        QCOMPARE(tabs->count(), 3);
+        QCOMPARE(tabs->tabText(1), QStringLiteral("DNS History"));
         QVERIFY(table->isSortingEnabled());
         QCOMPARE(table->model()->columnCount(), 9);
         QCOMPARE(table->model()->headerData(7, Qt::Horizontal).toString(), QStringLiteral("Process"));
@@ -143,7 +144,7 @@ private slots:
         auto *table = window.findChild<QTableView *>(QStringLiteral("dnsPeepTable"));
         QVERIFY(tabs && table);
         table->setModel(&model);
-        tabs->setCurrentIndex(tabs->count() - 1);
+        tabs->setCurrentIndex(1);
         window.show();
         table->selectAll();
         const QPoint position = table->visualRect(model.index(1, 1)).center();
@@ -175,6 +176,128 @@ private slots:
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("alpha.example\tfalkon\nbeta.example\tresolver"));
         QVERIFY(copy(QStringLiteral("Copy column")));
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("falkon\nresolver"));
+    }
+
+    void processBandwidthTabAndControlsExist()
+    {
+        MainWindow window;
+        window.show();
+        auto *tabs = window.findChild<QTabWidget *>();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("bandwidthTable"));
+        auto *filter = window.findChild<QLineEdit *>(QStringLiteral("bandwidthFilter"));
+        auto *interface = window.findChild<QComboBox *>(QStringLiteral("bandwidthInterface"));
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
+        auto *udp = window.findChild<QCheckBox *>(QStringLiteral("bandwidthUdp"));
+        auto *clear = window.findChild<QPushButton *>(QStringLiteral("bandwidthClear"));
+        auto *exportButton = window.findChild<QPushButton *>(QStringLiteral("bandwidthExport"));
+        auto *status = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
+        QVERIFY(tabs && table && filter && interface && start && udp && clear && exportButton && status);
+        QCOMPARE(tabs->tabText(2), QStringLiteral("Process Bandwidth"));
+        QCOMPARE(table->model()->columnCount(), 10);
+        QCOMPARE(table->model()->headerData(0, Qt::Horizontal).toString(), QStringLiteral("Process"));
+        QCOMPARE(table->model()->headerData(4, Qt::Horizontal).toString(), QStringLiteral("Sent"));
+        QCOMPARE(table->model()->headerData(7, Qt::Horizontal).toString(), QStringLiteral("Total received"));
+        QCOMPARE(table->contextMenuPolicy(), Qt::CustomContextMenu);
+        QCOMPARE(interface->itemData(0).toString(), QStringLiteral("*"));
+        QVERIFY(udp->isChecked());
+        QVERIFY(!start->isChecked());
+        const bool installed = QFileInfo(QStringLiteral(NETACTVIEW_BANDWIDTH_PATH)).exists();
+        QCOMPARE(start->isEnabled(), installed);
+        if (!installed)
+            QVERIFY(status->text().contains(QStringLiteral("Install or update privileged helpers")));
+    }
+
+    void processBandwidthHelpDescribesPrivileges()
+    {
+        MainWindow window;
+        auto *action = window.findChild<QAction *>(QStringLiteral("bandwidthHelp"));
+        QVERIFY(action);
+        bool seen = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            seen = dialog->text().contains(QStringLiteral("NetHogs")) &&
+                   dialog->text().contains(QStringLiteral("one administrator authorization")) &&
+                   dialog->text().contains(QStringLiteral("unknown TCP"));
+            dialog->accept();
+        });
+        action->trigger();
+        QVERIFY(seen);
+    }
+
+    void processBandwidthMonitorsLiveTraffic()
+    {
+        if (qEnvironmentVariable("NETACTVIEW_TEST_BANDWIDTH_GUI") != QLatin1String("1"))
+            QSKIP("Requires installed helpers and a test pkexec");
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("bandwidthTable"));
+        auto *interface = window.findChild<QComboBox *>(QStringLiteral("bandwidthInterface"));
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
+        auto *status = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
+        QVERIFY(table && interface && start && status);
+        QVERIFY2(start->isEnabled(), qPrintable(status->text()));
+        const int loopback = interface->findData(QStringLiteral("lo"));
+        QVERIFY(loopback > 0);
+        interface->setCurrentIndex(loopback);
+        QTimer confirm;
+        connect(&confirm, &QTimer::timeout, &window, [] {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                if (dialog->standardButtons() & QMessageBox::Yes)
+                    dialog->button(QMessageBox::Yes)->click();
+                else
+                    QFAIL(qPrintable(dialog->text()));
+            }
+        });
+        confirm.start(20);
+        start->click();
+        QTRY_VERIFY_WITH_TIMEOUT(status->text().contains(QStringLiteral("Rows appear")), 10000);
+        QVERIFY(!interface->isEnabled());
+        QCOMPARE(start->text(), QStringLiteral("Stop monitoring"));
+
+        const int server = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof address;
+        QVERIFY(server >= 0 && bind(server, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0 &&
+                listen(server, 1) == 0 &&
+                getsockname(server, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+        const int client = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(client >= 0 && ::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0);
+        const int peer = accept(server, nullptr, nullptr);
+        QVERIFY(peer >= 0);
+        const QString pid = QString::number(getpid());
+        auto findRow = [&] {
+            for (int row = 0; row < table->model()->rowCount(); ++row)
+                if (table->model()->index(row, 1).data().toString() == pid)
+                    return row;
+            return -1;
+        };
+        QByteArray payload(65536, 'x');
+        char sink[65536];
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (findRow() < 0 && elapsed.elapsed() < 15000) {
+            QVERIFY(::send(client, payload.constData(), payload.size(), 0) > 0);
+            while (::recv(peer, sink, sizeof sink, MSG_DONTWAIT) > 0) {}
+            QTest::qWait(50);
+        }
+        ::close(peer);
+        ::close(client);
+        ::close(server);
+        const int row = findRow();
+        QVERIFY2(row >= 0, qPrintable(status->text()));
+        QCOMPARE(table->model()->index(row, 2).data().toString(), QStringLiteral("root"));
+        QCOMPARE(table->model()->index(row, 3).data().toString(), QStringLiteral("lo"));
+        QCOMPARE(table->model()->index(row, 8).data().toString(), QStringLiteral("Active"));
+        QVERIFY(table->model()->index(row, 6).data(Qt::UserRole).toULongLong() > 0);
+        confirm.stop();
+        start->click();
+        QTRY_COMPARE_WITH_TIMEOUT(start->text(), QStringLiteral("Start monitoring"), 5000);
+        QCOMPARE(status->text(), QStringLiteral("Monitoring stopped."));
+        QCOMPARE(table->model()->index(row, 8).data().toString(), QStringLiteral("Stopped"));
     }
 
     void csvEscapesUntrustedText()

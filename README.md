@@ -23,6 +23,11 @@ Use Clear or Export explicitly; DNS history is not saved automatically.
 In DNS History, right-click a row to copy the selected rows or the clicked
 column's values for those rows.
 
+Process Bandwidth is a NetHogs-style view of which programs are sending and
+receiving data. It uses the bundled NetHogs 0.9.0 engine, is opt-in, and shows
+per-process sent and received rates and session totals; see
+[Optional Process Bandwidth monitoring](#optional-process-bandwidth-monitoring).
+
 The color scheme follows the desktop appearance portal when available, with
 a KDE color-configuration fallback. **View > Color scheme** also allows an
 explicit light or dark palette. The bundled palette is not the native Breeze
@@ -45,10 +50,13 @@ sudo apt install build-essential cmake pkg-config gettext qt6-base-dev qt6-wayla
 
 The DNS History helper and its optional eBPF attribution support also require
 `clang`, `python3`, `libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile the
-embedded eBPF program and static helpers:
+embedded eBPF program and static helpers. The Process Bandwidth helper needs
+`flex` and `bison`: CMake downloads libpcap 1.10.7 from GitHub, verifies its
+SHA-256 hash and builds a minimal static copy. For offline builds, pass a local
+copy of the same archive with `-DNETACTVIEW_LIBPCAP_URL=/path/to/libpcap-1.10.7.tar.gz`.
 
 ```sh
-sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev
+sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev flex bison
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -59,6 +67,9 @@ make -C tests check
 The default tests use `/proc` and live local sockets and do not require root.
 The live eBPF attribution test is opt-in and requires root plus kernel tracing
 support: run `NETACTVIEW_TEST_BPF=1 ctest --test-dir build --output-on-failure`.
+Live tests of the bandwidth helper (`NETACTVIEW_TEST_BANDWIDTH=1`) and DNS capture
+(`NETACTVIEW_TEST_CAPTURE=1`) also require root and should run in a disposable
+container.
 
 ## AppImage
 
@@ -96,14 +107,44 @@ with the host's Mesa/EGL drivers.
 ## Privileged helpers and optional process details
 
 Choose **Edit > Install or update privileged helpers...** and approve once to
-install or update both the Connections helper and the DNS History helper,
-including optional eBPF attribution support and their polkit policies. Only
+install or update the Connections helper, the DNS History helper (including
+optional eBPF attribution support), the Process Bandwidth helper and their
+polkit policies. Only
 proceed if you trust the AppImage. Files are installed root-owned under
 `/usr/local/libexec` and `/usr/share/polkit-1/actions`. A polkit authentication
 agent and `/usr/bin/pkexec` are required. The installer is temporarily copied
 to `/tmp` so polkit can access it even when the AppImage is mounted using FUSE;
 `/tmp` must allow executable files. Upgrading also removes the superseded
 standalone DNS capture and attribution helpers and the old attribution policy.
+
+## Optional Process Bandwidth monitoring
+
+The **Process Bandwidth** tab lists programs using the network, with PID, user,
+interface, current sent and received rates (averaged over a few seconds) and
+totals. Choose one interface or **All active interfaces** (non-loopback
+interfaces that are up). TCP is always measured. **Include UDP** also
+attributes UDP traffic such as QUIC and DNS; change it before starting.
+Traffic that cannot be matched to a socket appears as `unknown TCP`,
+`unknown UDP` or `unknown IP`. Loopback traffic is reported as sent because
+both endpoints are local. Idle processes and totals are kept, including across
+restarts, until you press **Clear**. Right-click to copy rows or a column, and
+use **Export** to save CSV or text.
+
+Starting requires one administrator authorization through the separate
+`org.netactview.bandwidth` polkit action. The `netactview-bandwidth` helper
+statically links the NetHogs 0.9.0 library (`third_party/nethogs`) and a minimal
+libpcap. Before capturing, it switches to your user account and keeps only
+`CAP_NET_RAW`, `CAP_NET_ADMIN`, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`.
+These are needed to capture packet headers and map sockets in `/proc` to their
+processes, including other users' processes. It also clears its environment
+and sets no-new-privileges, non-dumpable and a reduced capability bounding set.
+Packet payloads are not reported. The helper stops when you press **Stop
+monitoring** or close NetactView.
+
+Process names come from each program's command line (`argv[0]`), so programs
+can choose misleading names. Hover over a process to see the full name, and use
+the Program column. The GUI validates every helper record and limits record
+size and the number of rows.
 
 ## Optional DNS History capture
 

@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+import json
+import os
+import pwd
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+HELPER = sys.argv.pop()
+LIVE = os.environ.get("NETACTVIEW_TEST_BANDWIDTH") == "1" and os.geteuid() == 0
+# CAP_DAC_READ_SEARCH, CAP_NET_ADMIN, CAP_NET_RAW and CAP_SYS_PTRACE.
+EXPECTED_CAPABILITIES = (1 << 2) | (1 << 12) | (1 << 13) | (1 << 19)
+
+
+def nobody_env():
+    env = {"PATH": "/usr/bin:/bin", "PKEXEC_UID": str(pwd.getpwnam("nobody").pw_uid)}
+    return env
+
+
+class BandwidthHelperTest(unittest.TestCase):
+    def test_requires_pkexec(self):
+        env = os.environ.copy()
+        env.pop("PKEXEC_UID", None)
+        result = subprocess.run([HELPER, "--monitor", "lo"], env=env, text=True,
+                                capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pkexec", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    @unittest.skipUnless(LIVE, "argument checks require an explicitly enabled isolated root environment")
+    def test_rejects_invalid_arguments_and_users(self):
+        env = nobody_env()
+        for arguments in (["--monitor", "any"], ["--monitor", "missing0"], ["--monitor", "a/b"],
+                          ["--monitor", "interface-name-too-long"], ["--monitor"], ["--monitor-all", "x"],
+                          ["--monitor", "lo", "--udp", "--udp"], ["--capture", "lo"], []):
+            result = subprocess.run([HELPER, *arguments], env=env, text=True, stdin=subprocess.PIPE,
+                                    capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0, arguments)
+            self.assertEqual(result.stdout, "", arguments)
+        for uid in ("0", "not-a-uid", "4294967295", "-1"):
+            env["PKEXEC_UID"] = uid
+            result = subprocess.run([HELPER, "--monitor", "lo"], env=env, text=True, stdin=subprocess.PIPE,
+                                    capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0, uid)
+            self.assertEqual(result.stdout, "")
+        result = subprocess.run([HELPER, "--monitor", "lo"], env=nobody_env(), input="", text=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pipes", result.stderr)
+
+    @unittest.skipUnless(LIVE, "live monitoring requires an explicitly enabled isolated root environment")
+    def test_attributes_loopback_traffic_with_reduced_privileges(self):
+        process = subprocess.Popen([HELPER, "--monitor", "lo", "--udp"], env=nobody_env(),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        buffer = b""
+
+        def read_record(timeout):
+            nonlocal buffer
+            deadline = time.monotonic() + timeout
+            while b"\n" not in buffer:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    return None
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    self.fail("monitor stopped: " + process.stderr.read().decode())
+                buffer += chunk
+            line, buffer = buffer.split(b"\n", 1)
+            return json.loads(line)
+
+        stop = threading.Event()
+
+        def traffic():
+            with socket.socket() as server:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                with socket.create_connection(server.getsockname()) as client:
+                    peer, _ = server.accept()
+                    with peer, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_server, \
+                         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_client:
+                        udp_server.bind(("127.0.0.1", 0))
+                        while not stop.is_set():
+                            client.sendall(b"x" * 32768)
+                            peer.recv(65536)
+                            udp_client.sendto(b"y" * 1024, udp_server.getsockname())
+                            udp_server.recv(2048)
+                            time.sleep(0.05)
+
+        worker = threading.Thread(target=traffic)
+        try:
+            self.assertEqual(read_record(5), {"ready": True})
+            with open(f"/proc/{process.pid}/status", encoding="ascii") as status_file:
+                status = dict(line.rstrip("\n").split(":\t", 1) for line in status_file if ":\t" in line)
+            nobody = pwd.getpwnam("nobody")
+            self.assertEqual(status["Uid"].split(), [str(nobody.pw_uid)] * 4)
+            self.assertEqual(status["Gid"].split(), [str(nobody.pw_gid)] * 4)
+            self.assertEqual(int(status["CapEff"], 16), EXPECTED_CAPABILITIES)
+            self.assertEqual(int(status["CapPrm"], 16), EXPECTED_CAPABILITIES)
+            self.assertEqual(int(status["CapBnd"], 16), EXPECTED_CAPABILITIES)
+            self.assertEqual(int(status["CapInh"], 16), 0)
+            self.assertEqual(int(status["CapAmb"], 16), 0)
+            self.assertEqual(status["NoNewPrivs"].strip(), "1")
+            worker.start()
+            found = None
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                record = read_record(deadline - time.monotonic())
+                if record is None:
+                    break
+                self.assertIn(record["event"], ("set", "remove"))
+                # NetHogs counts loopback traffic as sent because both endpoints are local.
+                if record["event"] == "set" and record["pid"] == os.getpid() and record["sent"] > 0:
+                    found = record
+                    break
+            self.assertIsNotNone(found, "traffic from the root-owned test process was not attributed")
+            self.assertEqual(found["uid"], 0)
+            self.assertEqual(found["device"], "lo")
+            self.assertIn("python", found["name"])
+        finally:
+            stop.set()
+            if worker.is_alive():
+                worker.join(5)
+            process.stdin.close()
+            try:
+                code = process.wait(5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                self.fail("monitor did not stop when its controller pipe closed")
+            process.stdout.close()
+            process.stderr.close()
+        self.assertEqual(code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

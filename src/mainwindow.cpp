@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "mainwindow.h"
+#include "bandwidth.h"
 #include "csv.h"
 #include "installer.h"
 #include "theme.h"
@@ -54,6 +55,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <pwd.h>
 #include <sys/stat.h>
 
 extern "C" {
@@ -262,6 +264,12 @@ MainWindow::MainWindow()
       dnsInterface(new QComboBox(this)), dnsStart(new QPushButton(tr("Start capture"), this)),
       dnsAttribution(new QCheckBox(tr("Use eBPF process attribution"), this)),
       dnsStatus(new QLabel(tr("Capture stopped. No DNS packets are recorded."), this)),
+      bandwidthMonitor(new QProcess(this)), bandwidthModel(new QStandardItemModel(this)),
+      bandwidthProxy(new QSortFilterProxyModel(this)), bandwidthTable(new QTableView(this)),
+      bandwidthFilter(new QLineEdit(this)), bandwidthInterface(new QComboBox(this)),
+      bandwidthStart(new QPushButton(tr("Start monitoring"), this)),
+      bandwidthUdp(new QCheckBox(tr("Include UDP"), this)),
+      bandwidthStatus(new QLabel(tr("Monitoring stopped."), this)),
       theme(new ThemeManager(this)),
       helperAction(nullptr), dnsAction(nullptr), autoRefreshAction(nullptr),
       closedAction(nullptr), unestablishedAction(nullptr), colorsAction(nullptr),
@@ -320,7 +328,7 @@ MainWindow::MainWindow()
     dnsTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     dnsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     dnsTable->horizontalHeader()->setStretchLastSection(true);
-    for (auto *view : {table, dnsTable}) {
+    for (auto *view : {table, dnsTable, bandwidthTable}) {
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QTableView::customContextMenuRequested, this,
                 [this, view](const QPoint &position) { contextMenu(view, position); });
@@ -364,7 +372,95 @@ MainWindow::MainWindow()
     dnsLayout->addWidget(dnsFilter);
     dnsLayout->addWidget(dnsTable);
     tabs->addTab(dnsPage, tr("DNS History"));
+
+    bandwidthModel->setHorizontalHeaderLabels({
+        tr("Process"), tr("PID"), tr("User"), tr("Interface"), tr("Sent"), tr("Received"),
+        tr("Total sent"), tr("Total received"), tr("State"), tr("Program")
+    });
+    bandwidthProxy->setSourceModel(bandwidthModel);
+    bandwidthProxy->setSortRole(Qt::UserRole);
+    bandwidthProxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
+    bandwidthProxy->setFilterKeyColumn(-1);
+    bandwidthTable->setModel(bandwidthProxy);
+    bandwidthTable->setObjectName(QStringLiteral("bandwidthTable"));
+    bandwidthTable->setSortingEnabled(true);
+    bandwidthTable->sortByColumn(5, Qt::DescendingOrder);
+    bandwidthTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    bandwidthTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    bandwidthTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    bandwidthTable->horizontalHeader()->setStretchLastSection(true);
+    bandwidthFilter->setObjectName(QStringLiteral("bandwidthFilter"));
+    bandwidthFilter->setPlaceholderText(tr("Search processes, users or interfaces"));
+    bandwidthFilter->setMaxLength(1024);
+    bandwidthInterface->setObjectName(QStringLiteral("bandwidthInterface"));
+    bandwidthInterface->addItem(tr("All active interfaces"), QStringLiteral("*"));
+    for (int i = 1; i < dnsInterface->count(); ++i)
+        bandwidthInterface->addItem(dnsInterface->itemText(i), dnsInterface->itemData(i));
+    bandwidthStart->setObjectName(QStringLiteral("bandwidthStart"));
+    bandwidthStart->setCheckable(true);
+    bandwidthUdp->setObjectName(QStringLiteral("bandwidthUdp"));
+    bandwidthUdp->setChecked(true);
+    bandwidthUdp->setToolTip(tr("Also attribute UDP traffic, such as QUIC and DNS, to processes."));
+    bandwidthStatus->setObjectName(QStringLiteral("bandwidthStatus"));
+    bandwidthStatus->setWordWrap(true);
+    auto *clearBandwidth = new QPushButton(tr("Clear"), this);
+    clearBandwidth->setObjectName(QStringLiteral("bandwidthClear"));
+    auto *exportBandwidth = new QPushButton(tr("Export"), this);
+    exportBandwidth->setObjectName(QStringLiteral("bandwidthExport"));
+    auto *bandwidthPage = new QWidget(this);
+    auto *bandwidthLayout = new QVBoxLayout(bandwidthPage);
+    auto *bandwidthControls = new QWidget(bandwidthPage);
+    auto *bandwidthControlLayout = new QHBoxLayout(bandwidthControls);
+    bandwidthControlLayout->setContentsMargins(0, 0, 0, 0);
+    bandwidthControlLayout->addWidget(bandwidthInterface);
+    bandwidthControlLayout->addWidget(bandwidthStart);
+    bandwidthControlLayout->addWidget(bandwidthUdp);
+    bandwidthControlLayout->addWidget(clearBandwidth);
+    bandwidthControlLayout->addWidget(exportBandwidth);
+    bandwidthLayout->addWidget(bandwidthStatus);
+    bandwidthLayout->addWidget(bandwidthControls);
+    bandwidthLayout->addWidget(bandwidthFilter);
+    bandwidthLayout->addWidget(bandwidthTable);
+    tabs->addTab(bandwidthPage, tr("Process Bandwidth"));
     setCentralWidget(tabs);
+    connect(bandwidthFilter, &QLineEdit::textChanged, this, [this](const QString &text) {
+        bandwidthProxy->setFilterRegularExpression(QRegularExpression::escape(text));
+    });
+    connect(bandwidthStart, &QPushButton::toggled, this, [this](bool enabled) {
+        if (enabled) startBandwidth(); else stopBandwidth();
+        updateBandwidthControls();
+    });
+    connect(clearBandwidth, &QPushButton::clicked, this, &MainWindow::clearBandwidthData);
+    connect(exportBandwidth, &QPushButton::clicked, this, [this] {
+        exportTable(bandwidthProxy, tr("Export Process Bandwidth"),
+                    tr("There are no Process Bandwidth rows to export."));
+    });
+    connect(bandwidthMonitor, &QProcess::stateChanged, this, [this] { updateBandwidthControls(); });
+    connect(bandwidthMonitor, &QProcess::readyReadStandardOutput, this, &MainWindow::readBandwidth);
+    connect(bandwidthMonitor, &QProcess::readyReadStandardError, this, [this] {
+        const QString message = QString::fromLocal8Bit(bandwidthMonitor->readAllStandardError()).trimmed();
+        if (!message.isEmpty()) {
+            bandwidthError = message.right(2048);
+            qWarning().noquote() << tr("Bandwidth helper: %1").arg(bandwidthError);
+        }
+    });
+    connect(bandwidthMonitor, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (bandwidthStart->isChecked() && !stoppingBandwidth && error != QProcess::Crashed)
+            bandwidthFailed(tr("Bandwidth monitor error: %1").arg(bandwidthMonitor->errorString()));
+    });
+    connect(bandwidthMonitor, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int, QProcess::ExitStatus status) {
+        if (bandwidthStart->isChecked() && !stoppingBandwidth) {
+            bandwidthFailed(!bandwidthError.isEmpty() ? bandwidthError : status == QProcess::NormalExit
+                                ? tr("Authorization was cancelled or monitoring stopped.")
+                                : tr("Bandwidth monitoring stopped unexpectedly."));
+        }
+    });
+    bandwidthAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH), true) &&
+                         trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false);
+    updateBandwidthControls();
+    if (!bandwidthAvailable)
+        bandwidthStatus->setText(tr("Use Edit > Install or update privileged helpers before starting monitoring."));
     connect(dnsFilter, &QLineEdit::textChanged, this, &MainWindow::updateDnsFilter);
     connect(dnsInterface, &QComboBox::currentIndexChanged, this, &MainWindow::updateDnsControls);
     connect(dnsStart, &QPushButton::toggled, this, [this](bool enabled) {
@@ -392,8 +488,9 @@ MainWindow::MainWindow()
     file->addAction(tr("Save As..."), this, [this] { saveData(true); }, QKeySequence::SaveAs);
     file->addAction(tr("Quit"), this, &QWidget::close, QKeySequence::Quit);
     auto *edit = menuBar()->addMenu(tr("&Edit"));
-    edit->addAction(tr("Copy selected rows"), this, [this, dnsPage] {
-        copySelected(tabs->currentWidget() == dnsPage ? dnsTable : table);
+    edit->addAction(tr("Copy selected rows"), this, [this, dnsPage, bandwidthPage] {
+        copySelected(tabs->currentWidget() == dnsPage ? dnsTable
+                     : tabs->currentWidget() == bandwidthPage ? bandwidthTable : table);
     }, QKeySequence::Copy);
     auto *refreshAction = edit->addAction(tr("Refresh"), this, &MainWindow::refresh, QKeySequence::Refresh);
     autoRefreshAction = edit->addAction(tr("Automatic refresh"));
@@ -497,10 +594,30 @@ MainWindow::MainWindow()
                "may appear instead of the original application. Short-lived sockets and encrypted "
                "DNS can also limit visibility. Uncertain results must not be guessed.\n\n"
                "Use Edit > Install or update privileged helpers to set up Connections details, "
-               "DNS capture and optional attribution with one installation authorization. "
+               "DNS capture, optional attribution and Process Bandwidth with one installation authorization. "
                "Starting DNS capture requires one authorization; Connections details are "
                "separately authorized. History is held in memory and is only "
                "saved if you explicitly export it."));
+    });
+    auto *bandwidthHelp = help->addAction(tr("Process Bandwidth"));
+    bandwidthHelp->setObjectName(QStringLiteral("bandwidthHelp"));
+    connect(bandwidthHelp, &QAction::triggered, this, [this] {
+        QMessageBox::information(this, tr("Process Bandwidth help"),
+            tr("Process Bandwidth shows which programs are sending and receiving data, using the "
+               "NetHogs 0.9.0 engine bundled with NetactView. Sent and Received are averaged over "
+               "the last few seconds. Totals and idle processes are kept, including across restarts, "
+               "until you press Clear.\n\n"
+               "Select one interface or all active non-loopback interfaces, then press Start "
+               "monitoring. Starting requires one administrator authorization. The helper keeps "
+               "only the capabilities needed to capture packets and map sockets to processes, "
+               "and runs as your user. It stops when you press Stop or close NetactView.\n\n"
+               "TCP is always measured. Include UDP also attributes UDP traffic such as QUIC; "
+               "change it before starting. Traffic that cannot be matched to a socket is shown "
+               "as unknown TCP, unknown UDP or unknown IP. Process names come from each program's "
+               "command line, so they may be paths or names chosen by the program.\n\n"
+               "Use Edit > Install or update privileged helpers to install the bandwidth helper "
+               "together with the other helpers. Data is held in memory and is only saved if you "
+               "explicitly export it."));
     });
     connect(helper, &QProcess::readyReadStandardOutput, this, &MainWindow::readHelper);
     helperTimeout->setSingleShot(true);
@@ -597,6 +714,7 @@ MainWindow::~MainWindow()
         QHostInfo::abortHostLookup(id);
     stopHelper();
     stopDnsCapture();
+    stopBandwidth();
     watcher.waitForFinished();
     nactv_net_free();
 }
@@ -604,6 +722,11 @@ MainWindow::~MainWindow()
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     stopDnsCapture();
+    {
+        const QSignalBlocker blocker(bandwidthStart);
+        bandwidthStart->setChecked(false);
+    }
+    stopBandwidth();
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/columns"), table->horizontalHeader()->saveState());
@@ -977,10 +1100,10 @@ void MainWindow::installHelpers()
         return;
     }
     if (QMessageBox::question(this, tr("Install or update privileged helpers"),
-            tr("Install or update the Connections helper and the DNS History helper, including "
-               "optional eBPF process attribution, as root?\n\n"
-               "Connections process details and DNS capture each require separate authorization "
-               "when used. Only proceed if you trust this AppImage."))
+            tr("Install or update the Connections helper, the DNS History helper (including "
+               "optional eBPF process attribution) and the Process Bandwidth helper as root?\n\n"
+               "Connections process details, DNS capture and bandwidth monitoring each require "
+               "separate authorization when used. Only proceed if you trust this AppImage."))
         != QMessageBox::Yes)
         return;
     auto directory = std::make_shared<QTemporaryDir>(QStringLiteral("/tmp/netactview-installer-XXXXXX"));
@@ -1000,12 +1123,18 @@ void MainWindow::installHelpers()
             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
             trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false) &&
             trustedFile(QString::fromUtf8(NETACTVIEW_HELPER_PATH), true) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_POLICY_PATH), false)) {
+            trustedFile(QString::fromUtf8(NETACTVIEW_POLICY_PATH), false) &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH), true) &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false)) {
             dnsCaptureAvailable = true;
+            bandwidthAvailable = true;
             updateDnsControls();
+            updateBandwidthControls();
+            if (!bandwidthStart->isChecked())
+                bandwidthStatus->setText(tr("Monitoring stopped."));
             QMessageBox::information(this, tr("Helpers installed"),
-                                     tr("Installation complete. DNS capture and Connections process details "
-                                        "are authorized separately when started."));
+                                     tr("Installation complete. DNS capture, bandwidth monitoring and "
+                                        "Connections process details are authorized separately when started."));
         } else {
             QMessageBox::warning(this, tr("Helper installation failed"),
                                  error.isEmpty() ? tr("Installation was cancelled or failed.") : error);
@@ -1216,11 +1345,16 @@ void MainWindow::clearDnsData()
 
 void MainWindow::exportDnsData()
 {
-    if (dnsProxy->rowCount() == 0) {
-        QMessageBox::information(this, tr("Nothing to export"), tr("There are no DNS History rows to export."));
+    exportTable(dnsProxy, tr("Export DNS History"), tr("There are no DNS History rows to export."));
+}
+
+void MainWindow::exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage)
+{
+    if (source->rowCount() == 0) {
+        QMessageBox::information(this, tr("Nothing to export"), emptyMessage);
         return;
     }
-    const QString name = QFileDialog::getSaveFileName(this, tr("Export DNS History"),
+    const QString name = QFileDialog::getSaveFileName(this, title,
                                                        QString(), tr("CSV files (*.csv);;Text files (*.txt)"));
     if (name.isEmpty())
         return;
@@ -1234,14 +1368,15 @@ void MainWindow::exportDnsData()
     QTextStream out(&file);
     const bool csv = !file.fileName().endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive);
     QStringList values;
-    for (int col = 0; col < dnsProxy->columnCount(); ++col)
-        values << (csv ? csvField(dnsModel->horizontalHeaderItem(col)->text())
-                       : dnsModel->horizontalHeaderItem(col)->text());
+    for (int col = 0; col < source->columnCount(); ++col) {
+        const QString header = source->headerData(col, Qt::Horizontal).toString();
+        values << (csv ? csvField(header) : header);
+    }
     out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
-    for (int row = 0; row < dnsProxy->rowCount(); ++row) {
+    for (int row = 0; row < source->rowCount(); ++row) {
         values.clear();
-        for (int col = 0; col < dnsProxy->columnCount(); ++col) {
-            const QString text = dnsProxy->index(row, col).data().toString();
+        for (int col = 0; col < source->columnCount(); ++col) {
+            const QString text = source->index(row, col).data().toString();
             values << (csv ? csvField(text) : text);
         }
         out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
@@ -1249,6 +1384,200 @@ void MainWindow::exportDnsData()
     out.flush();
     if (out.status() != QTextStream::Ok || !file.commit())
         QMessageBox::critical(this, tr("Export failed"), file.errorString());
+}
+
+void MainWindow::startBandwidth()
+{
+    const QString interfaceName = bandwidthInterface->currentData().toString();
+    if (interfaceName.isEmpty()) {
+        bandwidthFailed(tr("Select a network interface."));
+        return;
+    }
+    if (QMessageBox::question(this, tr("Start Process Bandwidth"),
+            tr("Process Bandwidth will capture packet headers on %1 and inspect which processes own "
+               "network sockets, including processes of other users. Results stay in memory.\n\nContinue?")
+                .arg(bandwidthInterface->currentText())) != QMessageBox::Yes) {
+        const QSignalBlocker blocker(bandwidthStart);
+        bandwidthStart->setChecked(false);
+        return;
+    }
+    const QString monitorPath = QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH);
+    if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
+        bandwidthFailed(tr("A trusted /usr/bin/pkexec is required. Install your distribution's polkit package."));
+        return;
+    }
+    if (!trustedFile(monitorPath, true) ||
+        !trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false)) {
+        bandwidthAvailable = false;
+        bandwidthFailed(tr("The bandwidth helper or policy is missing or untrusted. "
+                           "Use Edit > Install or update privileged helpers."));
+        return;
+    }
+    bandwidthReady = false;
+    bandwidthOutput.clear();
+    bandwidthError.clear();
+    bandwidthTracker.endSession();
+    QStringList arguments{monitorPath};
+    if (interfaceName == QLatin1String("*"))
+        arguments << QStringLiteral("--monitor-all");
+    else
+        arguments << QStringLiteral("--monitor") << interfaceName;
+    if (bandwidthUdp->isChecked())
+        arguments << QStringLiteral("--udp");
+    bandwidthStatus->setText(tr("Waiting for administrator authorization..."));
+    bandwidthMonitor->start(QStringLiteral("/usr/bin/pkexec"), arguments);
+}
+
+void MainWindow::stopBandwidth()
+{
+    stoppingBandwidth = true;
+    bandwidthReady = false;
+    bandwidthOutput.clear();
+    bandwidthTracker.endSession();
+    if (bandwidthMonitor->state() != QProcess::NotRunning) {
+        bandwidthMonitor->closeWriteChannel();
+        if (!bandwidthMonitor->waitForFinished(1000)) {
+            bandwidthMonitor->kill();
+            bandwidthMonitor->waitForFinished(1000);
+        }
+    }
+    for (auto it = bandwidthItems.cbegin(); it != bandwidthItems.cend(); ++it) {
+        const int row = it.value()->row();
+        for (int col : {4, 5}) {
+            bandwidthModel->item(row, col)->setText(bandwidth::formatRate(0));
+            bandwidthModel->item(row, col)->setData(0.0, Qt::UserRole);
+        }
+        bandwidthModel->item(row, 8)->setText(tr("Stopped"));
+        bandwidthModel->item(row, 8)->setData(tr("Stopped"), Qt::UserRole);
+    }
+    bandwidthStatus->setText(tr("Monitoring stopped."));
+    stoppingBandwidth = false;
+    updateBandwidthControls();
+}
+
+void MainWindow::updateBandwidthControls()
+{
+    const bool running = bandwidthStart->isChecked() || bandwidthMonitor->state() != QProcess::NotRunning;
+    bandwidthInterface->setEnabled(!running);
+    bandwidthUdp->setEnabled(!running);
+    bandwidthStart->setEnabled(running || bandwidthAvailable);
+    bandwidthStart->setText(running ? tr("Stop monitoring") : tr("Start monitoring"));
+}
+
+void MainWindow::bandwidthFailed(const QString &message)
+{
+    qWarning().noquote() << tr("Bandwidth monitoring failed: %1").arg(message);
+    {
+        const QSignalBlocker blocker(bandwidthStart);
+        bandwidthStart->setChecked(false);
+    }
+    stopBandwidth();
+    bandwidthStatus->setText(tr("Monitoring stopped: %1").arg(message.left(2048)));
+    QMessageBox::warning(this, tr("Bandwidth monitoring failed"), message);
+}
+
+void MainWindow::readBandwidth()
+{
+    if (!bandwidthStart->isChecked()) {
+        bandwidthMonitor->readAllStandardOutput();
+        return;
+    }
+    bandwidthOutput += bandwidthMonitor->readAllStandardOutput();
+    if (bandwidthOutput.size() > 4 * 1024 * 1024) {
+        bandwidthFailed(tr("The bandwidth helper returned too much data."));
+        return;
+    }
+    qsizetype newline;
+    QSet<QString> changed;
+    while ((newline = bandwidthOutput.indexOf('\n')) >= 0) {
+        const QByteArray line = bandwidthOutput.left(newline);
+        bandwidthOutput.remove(0, newline + 1);
+        QString error;
+        const auto event = bandwidth::parseLine(line, error);
+        if (!event) {
+            bandwidthFailed(error);
+            return;
+        }
+        if (event->kind == bandwidth::Event::Ready) {
+            bandwidthReady = true;
+            bandwidthStatus->setText(tr("Monitoring %1. Rows appear when processes use the network.")
+                                         .arg(bandwidthInterface->currentText()));
+            continue;
+        }
+        if (!bandwidthReady) {
+            bandwidthFailed(tr("The bandwidth helper sent data before it was ready."));
+            return;
+        }
+        const QString key = bandwidthTracker.apply(*event);
+        if (!key.isEmpty())
+            changed.insert(key);
+    }
+    if (bandwidthOutput.size() > 8192) {
+        bandwidthFailed(tr("The bandwidth helper returned an oversized record."));
+        return;
+    }
+    for (const QString &key : std::as_const(changed))
+        updateBandwidthRow(key);
+    if (bandwidthTracker.overflowed())
+        bandwidthStatus->setText(tr("Monitoring %1. The process limit was reached; new processes are not shown.")
+                                     .arg(bandwidthInterface->currentText()));
+}
+
+QString MainWindow::userName(quint32 uid)
+{
+    const auto cached = userNames.constFind(uid);
+    if (cached != userNames.constEnd())
+        return *cached;
+    const passwd *account = getpwuid(static_cast<uid_t>(uid));
+    const QString name = account && account->pw_name ? QString::fromLocal8Bit(account->pw_name).left(64)
+                                                     : QString::number(uid);
+    if (userNames.size() < 1024)
+        userNames.insert(uid, name);
+    return name;
+}
+
+void MainWindow::updateBandwidthRow(const QString &key)
+{
+    const auto found = bandwidthTracker.rows().constFind(key);
+    if (found == bandwidthTracker.rows().constEnd())
+        return;
+    const bandwidth::Row &data = *found;
+    QStandardItem *first = bandwidthItems.value(key);
+    if (!first) {
+        QList<QStandardItem *> items;
+        for (int col = 0; col < bandwidthModel->columnCount(); ++col)
+            items << new QStandardItem;
+        first = items.first();
+        bandwidthModel->appendRow(items);
+        bandwidthItems.insert(key, first);
+    }
+    const int row = first->row();
+    const bool unknown = data.pid == 0;
+    const QString state = data.active ? tr("Active") : tr("Idle");
+    auto set = [this, row](int col, const QString &text, const QVariant &sort) {
+        QStandardItem *item = bandwidthModel->item(row, col);
+        if (item->text() != text)
+            item->setText(text);
+        item->setData(sort, Qt::UserRole);
+    };
+    set(0, bandwidth::programName(data.name), bandwidth::programName(data.name).toCaseFolded());
+    first->setToolTip(data.name);
+    set(1, unknown ? QString() : QString::number(data.pid), data.pid);
+    set(2, unknown ? QString() : userName(data.uid), unknown ? QString() : userName(data.uid));
+    set(3, data.device, data.device);
+    set(4, bandwidth::formatRate(data.sentRate), data.sentRate);
+    set(5, bandwidth::formatRate(data.receivedRate), data.receivedRate);
+    set(6, bandwidth::formatBytes(data.sent), QVariant::fromValue<qulonglong>(data.sent));
+    set(7, bandwidth::formatBytes(data.received), QVariant::fromValue<qulonglong>(data.received));
+    set(8, state, state);
+    set(9, data.name, data.name);
+}
+
+void MainWindow::clearBandwidthData()
+{
+    bandwidthTracker.clear();
+    bandwidthItems.clear();
+    bandwidthModel->removeRows(0, bandwidthModel->rowCount());
 }
 
 void MainWindow::helperFailed(const QString &message)

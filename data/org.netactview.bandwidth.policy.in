@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Net Activity Viewer</vendor>
+  <action id="org.netactview.bandwidth">
+    <description>Monitor per-process network bandwidth</description>
+    <message>Authentication is required to monitor per-process network bandwidth</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@NETACTVIEW_BANDWIDTH_PATH@</annotate>
+  </action>
+</policyconfig>

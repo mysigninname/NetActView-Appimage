@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.2.5 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.2.6 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -29,14 +29,17 @@ set(NETACTVIEW_HELPER_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-helper")
 set(NETACTVIEW_DNS_CAPTURE_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-history")
 set(NETACTVIEW_OLD_DNS_CAPTURE_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-capture")
 set(NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-attribution")
+set(NETACTVIEW_BANDWIDTH_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-bandwidth")
 set(NETACTVIEW_POLKIT_ACTIONS_DIR "/usr/share/polkit-1/actions" CACHE PATH "System polkit action directory")
 set(NETACTVIEW_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.inspect.policy")
 set(NETACTVIEW_DNS_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-capture.policy")
+set(NETACTVIEW_BANDWIDTH_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.bandwidth.policy")
 set(NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH
     "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-attribution.policy")
 foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH NETACTVIEW_DNS_CAPTURE_PATH NETACTVIEW_DNS_POLICY_PATH
              NETACTVIEW_OLD_DNS_CAPTURE_PATH NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH
-             NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH)
+             NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH NETACTVIEW_BANDWIDTH_PATH
+             NETACTVIEW_BANDWIDTH_POLICY_PATH)
     if(NOT "${${path}}" MATCHES "^/[a-zA-Z0-9_./-]+$" OR "${${path}}" MATCHES "(^|/)\\.\\.(/|$)")
         message(FATAL_ERROR "Unsafe installation path: ${${path}}")
     endif()
@@ -47,13 +50,39 @@ file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy" NETACTVIEW
 configure_file(helper/policy.h.in policy.h @ONLY)
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-capture.policy" NETACTVIEW_DNS_POLICY_XML)
 configure_file(helper/dns_policy.h.in dns_policy.h @ONLY)
+configure_file(data/org.netactview.bandwidth.policy.in org.netactview.bandwidth.policy @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.bandwidth.policy" NETACTVIEW_BANDWIDTH_POLICY_XML)
+configure_file(helper/bandwidth_policy.h.in bandwidth_policy.h @ONLY)
+
+# Minimal pinned libpcap for the statically linked bandwidth helper. Set
+# NETACTVIEW_LIBPCAP_URL to a local copy of the same archive for offline builds.
+include(ExternalProject)
+set(NETACTVIEW_LIBPCAP_URL
+    "https://github.com/the-tcpdump-group/libpcap/archive/refs/tags/libpcap-1.10.7.tar.gz"
+    CACHE STRING "libpcap 1.10.7 source archive")
+set(LIBPCAP_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/libpcap")
+set(LIBPCAP_STATIC_LIBRARY "${LIBPCAP_PREFIX}/lib/libpcap.a")
+file(MAKE_DIRECTORY "${LIBPCAP_PREFIX}/include")
+ExternalProject_Add(libpcap_external
+    URL "${NETACTVIEW_LIBPCAP_URL}"
+    URL_HASH SHA256=4ad339e52286366ab614290202117aab5c42aca9a35ffa0d74edff3c37058f52
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    INSTALL_DIR "${LIBPCAP_PREFIX}"
+    CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR> -DCMAKE_INSTALL_LIBDIR=lib
+               -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+               -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+               -DDISABLE_DBUS=ON -DDISABLE_RDMA=ON -DDISABLE_BLUETOOTH=ON
+               -DDISABLE_LINUX_USBMON=ON -DDISABLE_NETMAP=ON -DDISABLE_DAG=ON
+               -DDISABLE_SEPTEL=ON -DDISABLE_SNF=ON -DDISABLE_TC=ON -DBUILD_WITH_LIBNL=OFF
+               -DENABLE_REMOTE=OFF
+    BUILD_BYPRODUCTS "${LIBPCAP_STATIC_LIBRARY}")
 
 add_library(netactview_backend STATIC
     legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
 target_include_directories(netactview_backend PUBLIC legacy/src)
 target_link_libraries(netactview_backend PUBLIC PkgConfig::GLIB PkgConfig::GTOP)
 
-add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
+add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
 set_target_properties(netactview-qt PROPERTIES AUTOMOC ON)
 target_compile_features(netactview-qt PRIVATE cxx_std_17)
 target_compile_definitions(netactview-qt PRIVATE
@@ -61,6 +90,8 @@ target_compile_definitions(netactview-qt PRIVATE
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
     NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
     NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
+    NETACTVIEW_BANDWIDTH_PATH="${NETACTVIEW_BANDWIDTH_PATH}"
+    NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}"
     NETACTVIEW_VERSION="${PROJECT_VERSION}"
     NETACTVIEW_LOCALE_DIR="${CMAKE_INSTALL_FULL_DATADIR}/locale")
 add_dependencies(netactview-qt translations)
@@ -74,6 +105,33 @@ target_compile_definitions(netactview-helper PRIVATE
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}")
 target_compile_options(netactview-helper PRIVATE -fstack-protector-strong)
 target_link_options(netactview-helper PRIVATE -static-pie -Wl,-z,noexecstack)
+
+# NetHogs 0.9.0 library sources; see third_party/nethogs/README.NetactView.
+add_library(netactview_nethogs STATIC
+    third_party/nethogs/libnethogs.cpp third_party/nethogs/packet.cpp
+    third_party/nethogs/connection.cpp third_party/nethogs/process.cpp
+    third_party/nethogs/decpcap.c third_party/nethogs/inode2prog.cpp
+    third_party/nethogs/conninode.cpp third_party/nethogs/devices.cpp)
+add_dependencies(netactview_nethogs libpcap_external)
+target_compile_features(netactview_nethogs PRIVATE cxx_std_14)
+target_compile_definitions(netactview_nethogs PRIVATE VERSION="0.9.0")
+target_compile_options(netactview_nethogs PRIVATE -w -fstack-protector-strong)
+target_include_directories(netactview_nethogs PUBLIC third_party/nethogs "${LIBPCAP_PREFIX}/include")
+set_target_properties(netactview_nethogs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+find_package(Threads REQUIRED)
+add_executable(netactview-bandwidth helper/bandwidth.cpp)
+target_compile_features(netactview-bandwidth PRIVATE cxx_std_17)
+target_compile_options(netactview-bandwidth PRIVATE -fstack-protector-strong)
+target_link_libraries(netactview-bandwidth PRIVATE netactview_nethogs "${LIBPCAP_STATIC_LIBRARY}" Threads::Threads)
+target_link_options(netactview-bandwidth PRIVATE -static-pie -Wl,-z,noexecstack)
+
+set(DNS_BANDWIDTH_HELPER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/netactview_bandwidth_helper.h")
+add_custom_command(OUTPUT "${DNS_BANDWIDTH_HELPER_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-helper.py"
+            "$<TARGET_FILE:netactview-bandwidth>" "${DNS_BANDWIDTH_HELPER_HEADER}" netactviewBandwidthHelper
+    DEPENDS netactview-bandwidth tools/embed-helper.py
+    VERBATIM)
 
 set(DNS_CONNECTION_HELPER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/netactview_connection_helper.h")
 add_custom_command(OUTPUT "${DNS_CONNECTION_HELPER_HEADER}"
@@ -92,6 +150,8 @@ target_compile_definitions(netactview-dns-history PRIVATE
     NETACTVIEW_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
     NETACTVIEW_CONNECTION_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
     NETACTVIEW_CONNECTION_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
+    NETACTVIEW_BANDWIDTH_PATH="${NETACTVIEW_BANDWIDTH_PATH}"
+    NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}"
     NETACTVIEW_OLD_DNS_CAPTURE_PATH="${NETACTVIEW_OLD_DNS_CAPTURE_PATH}"
     NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH="${NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH}"
     NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH="${NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH}")
@@ -111,7 +171,7 @@ add_custom_command(OUTPUT "${DNS_BPF_HEADER}"
     DEPENDS "${DNS_BPF_OBJECT}" tools/embed-bpf.py
     VERBATIM)
 target_sources(netactview-dns-history PRIVATE "${DNS_BPF_HEADER}")
-target_sources(netactview-dns-history PRIVATE "${DNS_CONNECTION_HELPER_HEADER}")
+target_sources(netactview-dns-history PRIVATE "${DNS_CONNECTION_HELPER_HEADER}" "${DNS_BANDWIDTH_HELPER_HEADER}")
 target_include_directories(netactview-dns-history PRIVATE ${LIBBPF_INCLUDE_DIRS})
 target_link_directories(netactview-dns-history PRIVATE ${LIBBPF_STATIC_LIBRARY_DIRS})
 target_compile_options(netactview-dns-history PRIVATE ${LIBBPF_CFLAGS_OTHER})
@@ -119,6 +179,9 @@ target_link_libraries(netactview-dns-history PRIVATE ${LIBBPF_STATIC_LIBRARIES})
 if(NETACTVIEW_INSTALL_HELPER)
     install(TARGETS netactview-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
     install(TARGETS netactview-dns-history RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(TARGETS netactview-bandwidth RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.bandwidth.policy"
+            DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy"
             DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.dns-capture.policy"
@@ -152,17 +215,24 @@ if(BUILD_TESTING)
     target_compile_features(dns-pipeline-test PRIVATE cxx_std_17)
     target_include_directories(dns-pipeline-test PRIVATE src)
     add_test(NAME dns-pipeline COMMAND dns-pipeline-test)
+    add_executable(bandwidth-test tests/bandwidth_test.cpp src/bandwidth.cpp)
+    target_compile_features(bandwidth-test PRIVATE cxx_std_17)
+    target_include_directories(bandwidth-test PRIVATE src helper)
+    target_link_libraries(bandwidth-test PRIVATE Qt6::Core)
+    add_test(NAME bandwidth-parser COMMAND bandwidth-test)
     add_test(NAME version COMMAND netactview-qt --version)
     set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Net Activity Viewer ${PROJECT_VERSION}")
     find_package(Qt6 6.2 REQUIRED COMPONENTS Test)
-    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
+    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
     set_target_properties(qt-ui-test PROPERTIES AUTOMOC ON)
     target_compile_features(qt-ui-test PRIVATE cxx_std_17)
     target_compile_definitions(qt-ui-test PRIVATE
         NETACTVIEW_HELPER_PATH="${NETACTVIEW_HELPER_PATH}"
         NETACTVIEW_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
         NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
-        NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}")
+        NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
+        NETACTVIEW_BANDWIDTH_PATH="${NETACTVIEW_BANDWIDTH_PATH}"
+        NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}")
     target_include_directories(qt-ui-test PRIVATE src)
     target_link_libraries(qt-ui-test PRIVATE netactview_backend Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test Qt6::DBus)
     find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
@@ -182,5 +252,8 @@ if(BUILD_TESTING)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_attribution_live_test.py
                          $<TARGET_FILE:netactview-dns-history>)
         set_tests_properties(dns-attribution-live PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME bandwidth-helper
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bandwidth_helper_test.py
+                         $<TARGET_FILE:netactview-bandwidth>)
     endif()
 endif()

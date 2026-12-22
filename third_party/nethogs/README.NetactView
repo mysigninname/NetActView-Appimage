@@ -1,0 +1,20 @@
+NetHogs library sources used by netactview-bandwidth
+====================================================
+
+Upstream:  https://github.com/raboof/nethogs
+Version:   v0.9.0
+Archive:   https://github.com/raboof/nethogs/archive/refs/tags/v0.9.0.tar.gz
+SHA-256:   5961bef2155c05695d2fe7e79aa11194981b5afd1cad9bf1f259c7f30d5487c3
+License:   GPL-2.0-or-later (see COPYING)
+
+Only the libnethogs sources from src/ are included; the ncurses user interface,
+Python bindings and build files are omitted. Local changes:
+
+- libnethogs.cpp: advance to the next device when getLocal() fails in
+  nethogsmonitor_init() instead of looping forever.
+- process.cpp: remove the unused <ncurses.h> include so the library builds
+  without ncurses headers.
+
+To update, replace these files with the same files from a new release, reapply
+the changes above, update the version in CMakeLists.txt and this file, and run
+the bandwidth tests.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "bandwidth.h"
+
 #include <QFutureWatcher>
 #include <QElapsedTimer>
 #include <QHash>
@@ -27,6 +29,7 @@ class QPushButton;
 class QCheckBox;
 class QCloseEvent;
 class QMenu;
+class QStandardItem;
 class ThemeManager;
 
 struct ConnectionSnapshot {
@@ -107,6 +110,15 @@ private:
     void updateDnsControls();
     void attributeDnsRows(const QString &key);
     void pruneDnsAttributionEvents();
+    void exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage);
+    void startBandwidth();
+    void stopBandwidth();
+    void readBandwidth();
+    void bandwidthFailed(const QString &message);
+    void updateBandwidthControls();
+    void updateBandwidthRow(const QString &key);
+    void clearBandwidthData();
+    QString userName(quint32 uid);
 
     QStandardItemModel *model;
     QSortFilterProxyModel *proxy;
@@ -129,6 +141,23 @@ private:
     QPushButton *dnsStart;
     QCheckBox *dnsAttribution;
     QLabel *dnsStatus;
+    QProcess *bandwidthMonitor;
+    QStandardItemModel *bandwidthModel;
+    QSortFilterProxyModel *bandwidthProxy;
+    QTableView *bandwidthTable;
+    QLineEdit *bandwidthFilter;
+    QComboBox *bandwidthInterface;
+    QPushButton *bandwidthStart;
+    QCheckBox *bandwidthUdp;
+    QLabel *bandwidthStatus;
+    bandwidth::Tracker bandwidthTracker;
+    QHash<QString, QStandardItem *> bandwidthItems;
+    QHash<quint32, QString> userNames;
+    QByteArray bandwidthOutput;
+    QString bandwidthError;
+    bool bandwidthReady = false;
+    bool bandwidthAvailable = false;
+    bool stoppingBandwidth = false;
     ThemeManager *theme;
     QAction *helperAction;
     QAction *dnsAction;
