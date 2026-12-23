@@ -2,6 +2,7 @@
 #include "mainwindow.h"
 #include "csv.h"
 #include "installer.h"
+#include "registration.h"
 #include "theme.h"
 
 #include <QAbstractItemModel>
@@ -11,6 +12,8 @@
 #include <QContextMenuEvent>
 #include <QLineEdit>
 #include <QHostInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMessageBox>
 #include <QMenu>
 #include <QSettings>
@@ -64,6 +67,43 @@ private slots:
         QSettings settings;
         settings.clear();
         settings.sync();
+    }
+
+    void registrationLookupTargets()
+    {
+        QCOMPARE(registration::answerAddresses(
+                     QStringLiteral("CNAME: example.org, A: 192.168.1.2, A: 20.26.156.210, "
+                                    "AAAA: 2606:4700::1111, A: 20.26.156.210 (truncated)")),
+                 (QStringList{QStringLiteral("20.26.156.210"), QStringLiteral("2606:4700::1111")}));
+        for (const auto *address : {"::ffff:10.0.0.1", "100.64.0.1", "fe80::1%eth0", "224.1.1.1", "2001:db8::1"})
+            QVERIFY(registration::publicAddress(QLatin1String(address)).isNull());
+
+        const auto bootstrap = QJsonDocument::fromJson(
+            "{\"services\":["
+            "[[\"20.26.0.0/16\"],[\"http://example.org/\",\"https://example.org/registry/\"]],"
+            "[[\"20.0.0.0/8\"],[\"https://example.net/\"]],"
+            "[[\"2606::/16\"],[\"https://example.com/rdap\"]]]}").object();
+        QCOMPARE(registration::registryUrl(bootstrap, QHostAddress(QStringLiteral("20.26.156.210"))),
+                 QUrl(QStringLiteral("https://example.org/registry/ip/20.26.156.210")));
+        QCOMPARE(registration::registryUrl(bootstrap, QHostAddress(QStringLiteral("2606:4700::1111"))),
+                 QUrl(QStringLiteral("https://example.com/rdap/ip/2606:4700::1111")));
+        QVERIFY(registration::registryUrl(bootstrap, QHostAddress(QStringLiteral("8.8.8.8"))).isEmpty());
+    }
+
+    void registrationShowsNestedAbuseContactAndNotices()
+    {
+        const auto record = QJsonDocument::fromJson(
+            "{\"name\":\"NET-EXAMPLE\",\"startAddress\":\"20.0.0.0\",\"endAddress\":\"20.31.255.255\","
+            "\"cidr0_cidrs\":[{\"v4prefix\":\"20.0.0.0\",\"length\":11}],"
+            "\"entities\":[{\"roles\":[\"registrant\"],\"vcardArray\":[\"vcard\",[[\"fn\",{},\"text\",\"Example Corp\"]]],"
+            "\"entities\":[{\"roles\":[\"abuse\"],\"vcardArray\":[\"vcard\",[[\"email\",{},\"text\",\"abuse@example.org\"]]]}]}],"
+            "\"notices\":[{\"title\":\"Terms\",\"description\":[\"Registry terms apply.\"]}]}").object();
+        const auto summary = registration::registrationText(record, false);
+        QVERIFY(summary.contains(QStringLiteral("Registered to: Example Corp")));
+        QVERIFY(summary.contains(QStringLiteral("20.0.0.0/11")));
+        QVERIFY(summary.contains(QStringLiteral("abuse@example.org")));
+        QVERIFY(!summary.contains(QStringLiteral("Registry terms apply.")));
+        QVERIFY(registration::registrationText(record, true).contains(QStringLiteral("Registry terms apply.")));
     }
 
     void dnsPeepTabAndControlsExist()
@@ -177,6 +217,40 @@ private slots:
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("alpha.example\tfalkon\nbeta.example\tresolver"));
         QVERIFY(copy(QStringLiteral("Copy column")));
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("falkon\nresolver"));
+    }
+
+    void dnsHistoryWhoisOffersOnlyPublicAnswers()
+    {
+        QStandardItemModel model(1, 7);
+        model.setItem(0, 6, new QStandardItem(
+            QStringLiteral("A: 20.26.156.210, A: 10.1.2.3, AAAA: 2606:4700::1111")));
+        MainWindow window;
+        auto *tabs = window.findChild<QTabWidget *>();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("dnsPeepTable"));
+        QVERIFY(tabs && table);
+        table->setModel(&model);
+        tabs->setCurrentIndex(1);
+        window.show();
+        const auto index = model.index(0, 6);
+        table->scrollTo(index);
+        const auto position = table->visualRect(index).center();
+        QCOMPARE(table->indexAt(position), index);
+
+        QStringList addresses;
+        QTimer::singleShot(0, &window, [&] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                for (auto *action : menu->actions()) {
+                    if (action->text() == QStringLiteral("WHOIS lookup...") && action->menu()) {
+                        for (auto *lookup : action->menu()->actions())
+                            addresses << lookup->text();
+                    }
+                }
+                menu->close();
+            }
+        });
+        QContextMenuEvent event(QContextMenuEvent::Mouse, position, table->viewport()->mapToGlobal(position));
+        QApplication::sendEvent(table->viewport(), &event);
+        QCOMPARE(addresses, (QStringList{QStringLiteral("20.26.156.210"), QStringLiteral("2606:4700::1111")}));
     }
 
     void processBandwidthTabAndControlsExist()

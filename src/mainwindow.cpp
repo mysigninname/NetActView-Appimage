@@ -3,6 +3,7 @@
 #include "bandwidth.h"
 #include "csv.h"
 #include "installer.h"
+#include "registration.h"
 #include "theme.h"
 
 #include <QAction>
@@ -1973,6 +1974,31 @@ void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
     });
     if (view == table)
         addConnectionFilterActions(menu, index);
+    const auto text = index.data().toString();
+    QStringList addresses;
+    if (view == dnsTable && index.column() == 6) {
+        addresses = registration::answerAddresses(text);
+    } else if ((view == table && (index.column() == 1 || index.column() == 4))
+               || (view == bandwidthTable && index.parent().isValid() && index.column() == BandwidthProcess)) {
+        const auto address = registration::publicAddress(text);
+        if (!address.isNull())
+            addresses << address.toString();
+    }
+    if (!addresses.isEmpty()) {
+        menu.addSeparator();
+        if (addresses.size() == 1) {
+            menu.addAction(tr("WHOIS lookup..."), this, [this, address = QHostAddress(addresses.first())] {
+                registration::showLookup(this, address);
+            });
+        } else {
+            auto *lookups = menu.addMenu(tr("WHOIS lookup..."));
+            for (const auto &address : addresses) {
+                lookups->addAction(address, this, [this, ip = QHostAddress(address)] {
+                    registration::showLookup(this, ip);
+                });
+            }
+        }
+    }
     menu.exec(view->viewport()->mapToGlobal(position));
 }
 

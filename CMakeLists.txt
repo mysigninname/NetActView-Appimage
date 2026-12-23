@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.2.7 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.2.8 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -87,7 +87,7 @@ add_library(netactview_backend STATIC
 target_include_directories(netactview_backend PUBLIC legacy/src)
 target_link_libraries(netactview_backend PUBLIC PkgConfig::GLIB PkgConfig::GTOP)
 
-add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
+add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp src/registration.cpp)
 set_target_properties(netactview-qt PROPERTIES AUTOMOC ON)
 target_compile_features(netactview-qt PRIVATE cxx_std_17)
 target_compile_definitions(netactview-qt PRIVATE
@@ -228,7 +228,7 @@ if(BUILD_TESTING)
     add_test(NAME version COMMAND netactview-qt --version)
     set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Net Activity Viewer ${PROJECT_VERSION}")
     find_package(Qt6 6.2 REQUIRED COMPONENTS Test)
-    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp)
+    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp src/registration.cpp)
     set_target_properties(qt-ui-test PROPERTIES AUTOMOC ON)
     target_compile_features(qt-ui-test PRIVATE cxx_std_17)
     target_compile_definitions(qt-ui-test PRIVATE

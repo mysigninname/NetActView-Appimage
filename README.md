@@ -23,6 +23,13 @@ Use Clear or Export explicitly; DNS history is not saved automatically.
 In DNS History, right-click a row to copy the selected rows or the clicked
 column's values for those rows.
 
+Right-click a public IP address in Connections, a remote-address row in
+Process Bandwidth, or an IP answer in DNS History and choose **WHOIS lookup...**.
+The in-app dialog shows the network registration and any published contacts.
+The lookup uses HTTPS (RDAP), sends only the selected IP to the registry,
+and does not require privileged helpers. Registration does not identify the
+specific service using an address or indicate whether its traffic is safe.
+
 Process Bandwidth is a NetHogs-style view of which programs are sending and
 receiving data. It uses the bundled NetHogs 0.9.0 engine, is opt-in, and shows
 per-process sent and received rates and session totals; see
