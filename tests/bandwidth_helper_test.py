@@ -120,6 +120,19 @@ class BandwidthHelperTest(unittest.TestCase):
             self.assertEqual(found["uid"], 0)
             self.assertEqual(found["device"], "lo")
             self.assertIn("python", found["name"])
+            remote = None
+            deadline = time.monotonic() + 10
+            while remote is None and time.monotonic() < deadline:
+                record = read_record(deadline - time.monotonic())
+                if record is None:
+                    break
+                if record["event"] == "remote" and record["id"] == found["id"]:
+                    self.assertEqual(set(record), {"event", "id", "address", "sent", "received",
+                                                   "sentRate", "receivedRate"})
+                    remote = record
+            self.assertIsNotNone(remote, "no per-address traffic was reported")
+            self.assertEqual(remote["address"], "127.0.0.1")
+            self.assertGreater(remote["sent"], 0)
         finally:
             stop.set()
             if worker.is_alive():

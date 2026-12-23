@@ -1,0 +1,185 @@
+name: Check third-party updates
+
+# Weekly check of the components pinned in third_party/upstream.json.
+# Code and binary updates are proposed as pull requests for human review;
+# "watch" entries (projects that inspired features but contributed no code)
+# open an issue when upstream changes so the ideas can be reviewed manually.
+#
+# Pull requests opened with the default GITHUB_TOKEN do not trigger other
+# workflows. Add a fine-grained token with contents and pull-requests write
+# access as the UPSTREAM_PR_TOKEN secret to have CI run on update PRs.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-updates
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      updates: ${{ steps.check.outputs.updates }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Look for newer upstream versions
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/update-third-party.py check > check.json
+          cat check.json
+          echo "updates=$(jq -c '.updates' check.json)" >> "$GITHUB_OUTPUT"
+      - name: Open issues for watched projects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -c '.watches[]' check.json | while read -r watch; do
+            name=$(jq -r '.name' <<<"$watch")
+            repo=$(jq -r '.repo' <<<"$watch")
+            reviewed=$(jq -r '.reviewed' <<<"$watch")
+            latest=$(jq -r '.latest' <<<"$watch")
+            title="Review upstream changes in ${repo} (${latest:0:7})"
+            if gh issue list --state open --search "\"${title}\" in:title" --json number --jq '.[].number' | grep -q .; then
+              echo "Issue already open: ${title}"
+              continue
+            fi
+            {
+              echo "${repo} has changed since the last review."
+              echo
+              echo "- Changes: https://github.com/${repo}/compare/${reviewed}...${latest}"
+              echo "- Note: $(jq -r '.note' <<<"$watch")"
+              echo
+              echo "After reviewing, set \`reviewed\` for \`${name}\` in third_party/upstream.json to \`${latest}\`."
+            } > body.md
+            gh issue create --title "$title" --body-file body.md
+          done
+
+  update:
+    needs: check
+    if: needs.check.outputs.updates != '[]' && needs.check.outputs.updates != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        update: ${{ fromJSON(needs.check.outputs.updates) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ gcc make pkg-config libglib2.0-dev libgtop2-dev libgl1-mesa-dev \
+            qt6-base-dev qt6-wayland gettext python3 clang libbpf-dev libelf-dev zlib1g-dev flex bison dbus patch
+      - name: Apply update
+        id: apply
+        env:
+          NAME: ${{ matrix.update.name }}
+          VERSION: ${{ matrix.update.latest }}
+        run: |
+          mkdir -p result
+          if python3 tools/update-third-party.py apply "$NAME" "$VERSION" --body result/pr-body.md 2> result/apply.log; then
+            echo applied > result/status
+          else
+            cat result/apply.log
+            echo apply-failed > result/status
+          fi
+      - name: Build and test
+        if: steps.apply.outcome == 'success'
+        run: |
+          if [ "$(cat result/status)" = applied ]; then
+            if cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2 \
+                && ctest --test-dir build --output-on-failure; then
+              echo tested > result/status
+            else
+              echo tests-failed > result/status
+            fi
+          fi
+      - name: Record changes
+        env:
+          NAME: ${{ matrix.update.name }}
+          VERSION: ${{ matrix.update.latest }}
+        run: |
+          git add -A third_party CMakeLists.txt README.md src/mainwindow.cpp
+          git diff --cached --binary > result/update.patch
+          echo "$NAME" > result/name
+          echo "$VERSION" > result/version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: update-${{ matrix.update.name }}
+          path: result/
+          if-no-files-found: error
+
+  propose:
+    needs: [check, update]
+    if: always() && needs.update.result != 'skipped' && needs.check.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          token: ${{ secrets.UPSTREAM_PR_TOKEN || github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: update-*
+          path: results
+      - name: Open pull requests
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_PR_TOKEN || github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          base=$(git rev-parse HEAD)
+          for result in results/*/; do
+            name=$(cat "$result/name")
+            version=$(cat "$result/version")
+            status=$(cat "$result/status")
+            if ! [[ "$name" =~ ^[a-z0-9_-]+$ && "$version" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+              echo "Rejected malformed result: $result"
+              continue
+            fi
+            branch="upstream/${name}-${version}"
+            title="Update ${name} to ${version}"
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+              echo "Branch $branch already exists"
+              continue
+            fi
+            if [ "$status" = apply-failed ]; then
+              if ! gh issue list --state open --search "\"${title}\" in:title" --json number --jq '.[].number' | grep -q .; then
+                { echo "The automated update of ${name} to ${version} could not be applied:"; echo; echo '```'; cat "$result/apply.log"; echo '```'; } > issue.md
+                gh issue create --title "$title" --body-file issue.md
+              fi
+              continue
+            fi
+            python3 tools/update-third-party.py validate-diff "$result/update.patch"
+            git checkout -q -B "$branch" "$base"
+            git apply --index "$result/update.patch"
+            git commit -q -m "$title" -m "Automated update proposed by the upstream-updates workflow."
+            git push -q origin "$branch"
+            draft=()
+            if [ "$status" != tested ]; then
+              draft=(--draft)
+              printf '\n**Build or tests failed in the update workflow; see the run logs.**\n' >> "$result/pr-body.md"
+            fi
+            gh pr create "${draft[@]}" --base "${{ github.event.repository.default_branch }}" --head "$branch" \
+              --title "$title" --body-file "$result/pr-body.md"
+            git checkout -q "$base"
+          done

@@ -8,6 +8,68 @@ import shutil
 import subprocess
 
 
+# Static archives linked into the helpers (see CMakeLists.txt and pkg-config --static libbpf).
+STATIC_ARCHIVES = ("libbpf.a", "libelf.a", "libzstd.a", "libz.a", "libc.a", "libstdc++.a", "libgcc.a")
+
+
+def debian_package(path):
+    """Return the Debian package owning path, also trying the merged-/usr spelling."""
+    candidates = [str(path)]
+    text = str(path)
+    if text.startswith("/lib/"):
+        candidates.append("/usr" + text)
+    elif text.startswith("/usr/lib/"):
+        candidates.append(text[len("/usr"):])
+    for candidate in candidates:
+        result = subprocess.run(["dpkg-query", "-S", candidate], capture_output=True, text=True)
+        if result.returncode == 0:
+            return result.stdout.split(":", 1)[0].split(",", 1)[0].strip()
+    raise RuntimeError(f"Cannot determine the package that provides {path} for licence collection")
+
+
+def collect_licenses(root, build_dir, appdir, libraries):
+    """Ship the licences of all bundled or statically linked third-party code."""
+    licenses = appdir / "licenses"
+    licenses.mkdir()
+    index = ["Third-party licences bundled with NetactView", "",
+             "NetactView: GPL-2.0-or-later (COPYING)"]
+    own = {
+        "nethogs": (root / "third_party/nethogs/COPYING",
+                    "NetHogs library sources (netactview-bandwidth): GPL-2.0"),
+        "libpcap": (build_dir / "libpcap/LICENSE",
+                    "libpcap, statically linked (netactview-bandwidth): BSD-3-Clause"),
+        "sharun": (root / "third_party/licenses/sharun/LICENSE", "sharun launcher: MIT"),
+        "uruntime": (root / "third_party/licenses/uruntime/LICENSE", "uruntime AppImage runtime: MIT"),
+    }
+    for name, (source, description) in own.items():
+        if not source.is_file():
+            raise RuntimeError(f"Licence file missing: {source}")
+        (licenses / name).mkdir()
+        shutil.copy2(source, licenses / name / source.name)
+        index.append(f"{description} ({name}/{source.name})")
+    if not shutil.which("dpkg-query"):
+        raise RuntimeError("dpkg-query is required to collect licences of bundled system libraries")
+    packages = {debian_package(path) for path in libraries}
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if not compiler:
+        raise RuntimeError("A C compiler is required to locate static archives for licence collection")
+    for archive in STATIC_ARCHIVES:
+        located = subprocess.check_output([compiler, f"-print-file-name={archive}"], text=True).strip()
+        if not Path(located).is_absolute():
+            raise RuntimeError(f"Static archive not found: {archive}")
+        packages.add(debian_package(Path(located).resolve(strict=True)))
+    index += ["", "Debian copyright files for bundled and statically linked system libraries:"]
+    for package in sorted(packages):
+        source = Path("/usr/share/doc") / package / "copyright"
+        if not source.is_file():
+            raise RuntimeError(f"Copyright file missing for package {package}: {source}")
+        destination = licenses / "debian" / package
+        destination.mkdir(parents=True)
+        shutil.copy2(source, destination / "copyright")
+        index.append(f"  debian/{package}/copyright")
+    (licenses / "README").write_text("\n".join(index) + "\n", encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -108,10 +170,17 @@ def main():
             continue
         shutil.copy2(source, libdir / name)
     # These are loaded dynamically rather than through DT_NEEDED.
+    nss_sources = []
     for name in ("libnss_dns.so.2", "libnss_files.so.2"):
         matches = list(Path("/lib").glob(f"*/{name}"))
         if matches and not (libdir / name).exists():
-            shutil.copy2(matches[0].resolve(strict=True), libdir / name)
+            nss_sources.append(matches[0].resolve(strict=True))
+            shutil.copy2(nss_sources[-1], libdir / name)
+
+    bundled = [source for name, source in libraries.items() if name not in system_wayland_libraries]
+    bundled += binaries[1:]  # Qt plugins
+    bundled += nss_sources
+    collect_licenses(root, args.binary.resolve().parent, appdir, bundled)
 
     subprocess.run([str(appdir / "sharun"), "--gen-lib-path"], check=True)
     image = work / "filesystem.squashfs"

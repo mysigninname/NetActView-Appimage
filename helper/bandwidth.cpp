@@ -4,8 +4,11 @@ extern "C" {
 #include "libnethogs.h"
 }
 #include "bandwidth_json.h"
+#include "process.h"
 
+#include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <csignal>
@@ -15,6 +18,7 @@ extern "C" {
 #include <fcntl.h>
 #include <grp.h>
 #include <ifaddrs.h>
+#include <map>
 #include <linux/capability.h>
 #include <net/if.h>
 #include <poll.h>
@@ -26,8 +30,11 @@ extern "C" {
 #include <thread>
 #include <unistd.h>
 
+extern void (*netactview_process_hook)(int record_id, Process *process);
+
 namespace {
 int outputFd = -1;
+constexpr size_t maximumRemotesPerRecord = 256;
 constexpr size_t maximumNameBytes = 1024;
 constexpr unsigned monitoringCapabilities[] = {
     CAP_DAC_READ_SEARCH, CAP_NET_ADMIN, CAP_NET_RAW, CAP_SYS_PTRACE};
@@ -52,10 +59,116 @@ std::string rate(float kilobytesPerSecond)
     return buffer;
 }
 
+std::string rateValue(double bytesPerSecond)
+{
+    if (!std::isfinite(bytesPerSecond) || bytesPerSecond < 0) return "0";
+    char buffer[32];
+    std::snprintf(buffer, sizeof buffer, "%.0f", bytesPerSecond);
+    return buffer;
+}
+
+// Per-record connection state, used to report traffic per remote address
+// (ports are ignored) with totals that survive connection expiry.
+struct SeenConnection {
+    std::string remote;
+    uint64_t sent = 0;
+    uint64_t received = 0;
+};
+struct RemoteState {
+    uint64_t retiredSent = 0, retiredReceived = 0;
+    uint64_t reportedSent = 0, reportedReceived = 0;
+    bool reported = false;
+    bool moving = false;
+};
+struct RecordState {
+    std::map<const Connection *, SeenConnection> connections;
+    std::map<std::string, RemoteState> remotes;
+    std::chrono::steady_clock::time_point last;
+    bool hasLast = false;
+};
+std::map<int, RecordState> records;
+
+std::string remoteAddress(Packet *packet)
+{
+    char buffer[INET6_ADDRSTRLEN] = "";
+    const bool outgoing = packet->Outgoing();
+    const int family = packet->getFamily();
+    const void *address = family == AF_INET ? static_cast<const void *>(outgoing ? &packet->dip : &packet->sip)
+                        : family == AF_INET6 ? static_cast<const void *>(outgoing ? &packet->dip6 : &packet->sip6)
+                        : nullptr;
+    if (!address || !inet_ntop(family, address, buffer, sizeof buffer)) return {};
+    return buffer;
+}
+
+void retire(RecordState &state, const SeenConnection &seen)
+{
+    RemoteState &remote = state.remotes[seen.remote];
+    remote.retiredSent += seen.sent;
+    remote.retiredReceived += seen.received;
+}
+
+void processHook(int id, Process *process)
+{
+    if (id <= 0 || !process) return;
+    RecordState &state = records[id];
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = state.hasLast ? std::chrono::duration<double>(now - state.last).count() : 0;
+    state.last = now;
+    state.hasLast = true;
+    std::map<const Connection *, SeenConnection> current;
+    for (Connection *connection : process->connections) {
+        if (!connection || !connection->refpacket) continue;
+        std::string remote = remoteAddress(connection->refpacket);
+        if (remote.empty()) continue;
+        if (!state.remotes.count(remote) && state.remotes.size() >= maximumRemotesPerRecord)
+            remote = "other";
+        const auto previous = state.connections.find(connection);
+        // A freed connection's address may be reused by a new one; retire the old totals.
+        if (previous != state.connections.end() &&
+            (previous->second.remote != remote || connection->sumSent < previous->second.sent ||
+             connection->sumRecv < previous->second.received)) {
+            retire(state, previous->second);
+            state.connections.erase(previous);
+        }
+        current[connection] = {remote, connection->sumSent, connection->sumRecv};
+        state.remotes[remote];
+    }
+    for (const auto &[pointer, seen] : state.connections)
+        if (!current.count(pointer)) retire(state, seen);
+    state.connections = std::move(current);
+    std::map<std::string, std::pair<uint64_t, uint64_t>> totals;
+    for (const auto &[address, remote] : state.remotes)
+        totals[address] = {remote.retiredSent, remote.retiredReceived};
+    for (const auto &[pointer, seen] : state.connections) {
+        totals[seen.remote].first += seen.sent;
+        totals[seen.remote].second += seen.received;
+    }
+    for (auto &[address, remote] : state.remotes) {
+        const auto [sent, received] = totals[address];
+        const bool changed = !remote.reported || sent != remote.reportedSent ||
+                             received != remote.reportedReceived;
+        if (!changed && !remote.moving) continue;
+        const double sentRate = elapsed > 0 && sent >= remote.reportedSent
+            ? (sent - remote.reportedSent) / elapsed : 0;
+        const double receivedRate = elapsed > 0 && received >= remote.reportedReceived
+            ? (received - remote.reportedReceived) / elapsed : 0;
+        sendLine("{\"event\":\"remote\",\"id\":" + std::to_string(id) +
+                 ",\"address\":" + bandwidth_json::string(address.c_str(), INET6_ADDRSTRLEN) +
+                 ",\"sent\":" + std::to_string(sent) + ",\"received\":" + std::to_string(received) +
+                 ",\"sentRate\":" + rateValue(sentRate) +
+                 ",\"receivedRate\":" + rateValue(receivedRate) + "}");
+        remote.reported = true;
+        remote.reportedSent = sent;
+        remote.reportedReceived = received;
+        remote.moving = sentRate > 0 || receivedRate > 0;
+    }
+}
+
 void monitorCallback(int action, const NethogsMonitorRecord *record)
 {
     if (!record || record->record_id <= 0) return;
     if (action == NETHOGS_APP_ACTION_REMOVE) {
+        records.erase(record->record_id);
         sendLine("{\"event\":\"remove\",\"id\":" + std::to_string(record->record_id) + "}");
         return;
     }
@@ -221,6 +334,7 @@ int main(int argc, char **argv)
     }
     std::thread(watchController).detach();
     nethogs_enable_udp(udp);
+    netactview_process_hook = processHook;
     sendLine("{\"ready\":true}");
     char *devices[] = {device.data()};
     const int status = nethogsmonitor_loop_devices(monitorCallback, nullptr, interfaceName ? 1 : 0,

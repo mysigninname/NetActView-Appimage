@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.2.6 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.2.7 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -76,6 +76,11 @@ ExternalProject_Add(libpcap_external
                -DDISABLE_SEPTEL=ON -DDISABLE_SNF=ON -DDISABLE_TC=ON -DBUILD_WITH_LIBNL=OFF
                -DENABLE_REMOTE=OFF
     BUILD_BYPRODUCTS "${LIBPCAP_STATIC_LIBRARY}")
+# The AppImage packer ships this licence with the statically linked helper.
+ExternalProject_Add_Step(libpcap_external license
+    COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/LICENSE "${LIBPCAP_PREFIX}/LICENSE"
+    DEPENDEES install
+    BYPRODUCTS "${LIBPCAP_PREFIX}/LICENSE")
 
 add_library(netactview_backend STATIC
     legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
@@ -218,7 +223,7 @@ if(BUILD_TESTING)
     add_executable(bandwidth-test tests/bandwidth_test.cpp src/bandwidth.cpp)
     target_compile_features(bandwidth-test PRIVATE cxx_std_17)
     target_include_directories(bandwidth-test PRIVATE src helper)
-    target_link_libraries(bandwidth-test PRIVATE Qt6::Core)
+    target_link_libraries(bandwidth-test PRIVATE Qt6::Core Qt6::Network)
     add_test(NAME bandwidth-parser COMMAND bandwidth-test)
     add_test(NAME version COMMAND netactview-qt --version)
     set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Net Activity Viewer ${PROJECT_VERSION}")
@@ -255,5 +260,7 @@ if(BUILD_TESTING)
         add_test(NAME bandwidth-helper
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bandwidth_helper_test.py
                          $<TARGET_FILE:netactview-bandwidth>)
+        add_test(NAME third-party-updater
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/update_third_party_test.py)
     endif()
 endif()

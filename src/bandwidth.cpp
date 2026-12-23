@@ -2,9 +2,11 @@
 #include "bandwidth.h"
 
 #include <QCoreApplication>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <algorithm>
 #include <cmath>
 
 namespace bandwidth {
@@ -64,19 +66,31 @@ std::optional<Event> parseLine(const QByteArray &line, QString &error)
     double pid = 0, uid = 0, sent = 0, received = 0;
     const QJsonValue sentRate = object.value(QLatin1String("sentRate"));
     const QJsonValue receivedRate = object.value(QLatin1String("receivedRate"));
-    if (kind != QLatin1String("set") || object.size() != 10 ||
-        !text(object, "name", 1024, event.name) || !text(object, "device", 16, event.device) ||
-        !integer(object, "pid", 0, 4194304.0, pid) || !integer(object, "uid", 0, 4294967295.0, uid) ||
-        !integer(object, "sent", 0, maximumExactInteger, sent) ||
+    const bool remote = kind == QLatin1String("remote");
+    if (remote) {
+        QHostAddress address;
+        if (object.size() != 7 || !text(object, "address", 46, event.name) ||
+            (event.name != QLatin1String("other") &&
+             (!address.setAddress(event.name) || address.toString() != event.name))) {
+            error = tr("The bandwidth helper returned an invalid remote address record.");
+            return std::nullopt;
+        }
+    } else if (kind != QLatin1String("set") || object.size() != 10 ||
+               !text(object, "name", 1024, event.name) || !text(object, "device", 16, event.device) ||
+               !integer(object, "pid", 0, 4194304.0, pid) || !integer(object, "uid", 0, 4294967295.0, uid)) {
+        error = tr("The bandwidth helper returned an invalid process record.");
+        return std::nullopt;
+    }
+    if (!integer(object, "sent", 0, maximumExactInteger, sent) ||
         !integer(object, "received", 0, maximumExactInteger, received) ||
         !sentRate.isDouble() || !receivedRate.isDouble() ||
         !std::isfinite(sentRate.toDouble()) || !std::isfinite(receivedRate.toDouble()) ||
         sentRate.toDouble() < 0 || receivedRate.toDouble() < 0 ||
         sentRate.toDouble() > 1e13 || receivedRate.toDouble() > 1e13) {
-        error = tr("The bandwidth helper returned an invalid process record.");
+        error = tr("The bandwidth helper returned invalid traffic counters.");
         return std::nullopt;
     }
-    event.kind = Event::Set;
+    event.kind = remote ? Event::Remote : Event::Set;
     event.pid = static_cast<qint64>(pid);
     event.uid = static_cast<quint32>(uid);
     event.sent = static_cast<quint64>(sent);
@@ -86,82 +100,192 @@ std::optional<Event> parseLine(const QByteArray &line, QString &error)
     return event;
 }
 
+QString Tracker::rowKey(const Event &event)
+{
+    // NetHogs names sockets it cannot link to a process "local:port-remote:port"; one row per
+    // port is noise, so they share a single row and are broken down by remote address instead.
+    const bool unattributed = event.pid == 0 && !event.name.startsWith(QLatin1String("unknown "));
+    const QString name = unattributed ? QString::fromLatin1(unattributedName) : event.name;
+    return name + QChar(0) + QString::number(event.pid) + QChar(0) + QString::number(event.uid);
+}
+
 QString Tracker::apply(const Event &event)
 {
     if (event.kind == Event::Remove) {
-        const QString key = keysById.value(event.id);
+        const QString key = records.value(event.id).key;
         if (key.isEmpty()) return {};
         retire(event.id);
-        if (rowsByKey.contains(key)) {
-            Row &row = rowsByKey[key];
-            row.sentRate = row.receivedRate = 0;
-            row.active = false;
-        }
+        recompute(key);
         return key;
     }
-    if (event.kind != Event::Set) return {};
-    const QString key = event.name + QChar(0) + QString::number(event.pid) + QChar(0) +
-                        QString::number(event.uid);
-    const auto existing = keysById.constFind(event.id);
-    if (existing != keysById.constEnd() && *existing != key) return {};
-    if (!rowsByKey.contains(key) && rowsByKey.size() >= maximumRows) {
-        overflow = true;
-        return {};
+    if (event.kind == Event::Remote) {
+        auto record = records.find(event.id);
+        if (record == records.end()) return {};
+        record->remotes[event.name] = {event.sent, event.received, event.sentRate, event.receivedRate};
+        return recompute(record->key) ? record->key : QString();
     }
-    const int previous = activeIdByKey.value(key);
-    if (previous && previous != event.id)
-        retire(previous);
-    keysById.insert(event.id, key);
-    activeIdByKey.insert(key, event.id);
-    lastById.insert(event.id, {event.sent, event.received});
+    if (event.kind != Event::Set) return {};
+    const QString key = rowKey(event);
+    auto record = records.find(event.id);
+    if (record != records.end() && record->key != key) return {};
+    if (record == records.end()) {
+        record = records.insert(event.id, Record{});
+        record->key = key;
+        idsByKey[key].insert(event.id);
+    }
+    record->name = key.section(QChar(0), 0, 0);
+    record->pid = event.pid;
+    record->uid = event.uid;
+    record->device = event.device;
+    record->traffic = {event.sent, event.received, event.sentRate, event.receivedRate};
+    return recompute(key) ? key : QString();
+}
+
+bool Tracker::recompute(const QString &key)
+{
+    const QSet<int> ids = idsByKey.value(key);
+    auto row = rowsByKey.find(key);
+    if (row == rowsByKey.end()) {
+        if (ids.isEmpty()) return false;
+        if (rowsByKey.size() >= maximumRows) {
+            overflow = true;
+            return false;
+        }
+        row = rowsByKey.insert(key, Row{});
+        row->key = key;
+    }
     const Totals base = retired.value(key);
-    Row &row = rowsByKey[key];
-    row.key = key;
-    row.name = event.name;
-    row.pid = event.pid;
-    row.uid = event.uid;
-    row.device = event.device;
-    row.sent = base.sent + event.sent;
-    row.received = base.received + event.received;
-    row.sentRate = event.sentRate;
-    row.receivedRate = event.receivedRate;
-    row.active = true;
-    return key;
+    Traffic traffic{base.sent, base.received, 0, 0};
+    QHash<QString, Traffic> remotes;
+    auto addRemote = [&remotes](QString address, const Traffic &value) {
+        if (!remotes.contains(address) && remotes.size() >= maximumRemotesPerRow)
+            address = QStringLiteral("other");
+        Traffic &target = remotes[address];
+        target.sent += value.sent;
+        target.received += value.received;
+        target.sentRate += value.sentRate;
+        target.receivedRate += value.receivedRate;
+    };
+    const QHash<QString, Totals> retiredForKey = retiredRemotes.value(key);
+    for (auto it = retiredForKey.cbegin(); it != retiredForKey.cend(); ++it)
+        addRemote(it.key(), {it->sent, it->received, 0, 0});
+    for (int id : ids) {
+        const Record &record = records[id];
+        traffic.sent += record.traffic.sent;
+        traffic.received += record.traffic.received;
+        traffic.sentRate += record.traffic.sentRate;
+        traffic.receivedRate += record.traffic.receivedRate;
+        row->name = record.name;
+        row->pid = record.pid;
+        row->uid = record.uid;
+        if (!record.device.isEmpty()) row->device = record.device;
+        for (auto it = record.remotes.cbegin(); it != record.remotes.cend(); ++it)
+            addRemote(it.key(), *it);
+    }
+    // Remotes seen before a Clear only reappear once they carry new traffic.
+    for (auto it = remotes.begin(); it != remotes.end();)
+        it = it->sent || it->received || it->sentRate || it->receivedRate ? std::next(it) : remotes.erase(it);
+    row->sent = traffic.sent;
+    row->received = traffic.received;
+    row->sentRate = traffic.sentRate;
+    row->receivedRate = traffic.receivedRate;
+    row->active = !ids.isEmpty();
+    row->remotes = std::move(remotes);
+    return true;
 }
 
 void Tracker::retire(int id)
 {
-    const QString key = keysById.take(id);
-    const Totals last = lastById.take(id);
-    if (activeIdByKey.value(key) == id)
-        activeIdByKey.remove(key);
-    Totals &base = retired[key];
-    base.sent += last.sent;
-    base.received += last.received;
+    const Record record = records.take(id);
+    if (record.key.isEmpty()) return;
+    QSet<int> &ids = idsByKey[record.key];
+    ids.remove(id);
+    if (ids.isEmpty()) idsByKey.remove(record.key);
+    Totals &base = retired[record.key];
+    base.sent += record.traffic.sent;
+    base.received += record.traffic.received;
+    QHash<QString, Totals> &retiredForKey = retiredRemotes[record.key];
+    for (auto it = record.remotes.cbegin(); it != record.remotes.cend(); ++it) {
+        retiredForKey[it.key()].sent += it->sent;
+        retiredForKey[it.key()].received += it->received;
+    }
 }
 
 void Tracker::endSession()
 {
-    const QList<int> ids = keysById.keys();
+    const QList<int> ids = records.keys();
     for (int id : ids)
         retire(id);
-    for (Row &row : rowsByKey) {
-        row.sentRate = row.receivedRate = 0;
-        row.active = false;
-    }
+    const QStringList keys = rowsByKey.keys();
+    for (const QString &key : keys)
+        recompute(key);
 }
 
 void Tracker::clear()
 {
     rowsByKey.clear();
     retired.clear();
-    // Active records keep counting in the helper, so restart them from their current totals.
-    for (auto it = lastById.begin(); it != lastById.end(); ++it) {
-        Totals &base = retired[keysById.value(it.key())];
-        base.sent -= it->sent;
-        base.received -= it->received;
+    retiredRemotes.clear();
+    // Live records keep counting in the helper, so start them again from their current totals
+    // (unsigned arithmetic wraps back when the helper's counters are added again).
+    for (const Record &record : std::as_const(records)) {
+        Totals &base = retired[record.key];
+        base.sent -= record.traffic.sent;
+        base.received -= record.traffic.received;
+        for (auto it = record.remotes.cbegin(); it != record.remotes.cend(); ++it) {
+            Totals &remote = retiredRemotes[record.key][it.key()];
+            remote.sent -= it->sent;
+            remote.received -= it->received;
+        }
     }
     overflow = false;
+}
+
+QVector<Group> groupRows(const QHash<QString, Row> &rows, bool byProgram)
+{
+    QHash<QString, int> indexByKey;
+    QVector<Group> groups;
+    for (const Row &row : rows) {
+        const QString name = programName(row.name);
+        const bool unknown = row.pid == 0;
+        // Unknown traffic is never merged with real programs; users are kept separate.
+        const QString key = byProgram
+            ? (unknown ? QStringLiteral("unknown") : QStringLiteral("program")) + QChar(0) + name +
+                  QChar(0) + QString::number(row.uid)
+            : QStringLiteral("process") + QChar(0) + row.key;
+        auto found = indexByKey.constFind(key);
+        if (found == indexByKey.constEnd()) {
+            found = indexByKey.insert(key, groups.size());
+            Group group;
+            group.key = key;
+            group.name = name;
+            group.uid = row.uid;
+            group.unknown = unknown;
+            groups.append(group);
+        }
+        Group &group = groups[*found];
+        if (!group.paths.contains(row.name)) group.paths.append(row.name);
+        if (!unknown && !group.pids.contains(row.pid)) group.pids.append(row.pid);
+        if (!row.device.isEmpty() && !group.devices.contains(row.device)) group.devices.append(row.device);
+        group.traffic.sent += row.sent;
+        group.traffic.received += row.received;
+        group.traffic.sentRate += row.sentRate;
+        group.traffic.receivedRate += row.receivedRate;
+        group.active = group.active || row.active;
+        for (auto it = row.remotes.cbegin(); it != row.remotes.cend(); ++it) {
+            Traffic &traffic = group.remotes[it.key()];
+            traffic.sent += it->sent;
+            traffic.received += it->received;
+            traffic.sentRate += it->sentRate;
+            traffic.receivedRate += it->receivedRate;
+        }
+    }
+    for (Group &group : groups) {
+        std::sort(group.pids.begin(), group.pids.end());
+        group.paths.sort();
+        group.devices.sort();
+    }
+    return groups;
 }
 
 QString formatBytes(quint64 bytes)

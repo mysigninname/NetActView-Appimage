@@ -36,6 +36,12 @@ trap cleanup EXIT
     [[ $(grep -c '^X-AppImage-Version=' squashfs-root/netactview-qt.desktop) -eq 1 ]]
     [[ -x squashfs-root/shared/libexec/netactview-dns-history ]]
     grep -aq 'org.netactview.bandwidth' squashfs-root/shared/libexec/netactview-dns-history
+    for license in COPYING licenses/README licenses/nethogs/COPYING licenses/libpcap/LICENSE \
+                   licenses/sharun/LICENSE licenses/uruntime/LICENSE; do
+        [[ -s "squashfs-root/$license" ]]
+    done
+    ls squashfs-root/licenses/debian/*/copyright | grep -q 'libqt6core'
+    ls squashfs-root/licenses/debian/*/copyright | grep -q 'libbpf'
     for library in libwayland-client.so.0 libwayland-cursor.so.0 libwayland-egl.so.1; do
         [[ ! -e "squashfs-root/shared/lib/$library" ]]
     done

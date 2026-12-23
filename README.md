@@ -56,7 +56,37 @@ their authors and contributors.
 
 Bundled source copies keep their upstream license files.
 `third_party/nethogs/README.NetactView` records the exact NetHogs version and
-the local changes made to it.
+the local changes made to it; the changes are also kept as patch files in
+`third_party/nethogs/patches/`. The AppImage ships these licences, the
+sharun/uruntime licences and the Debian copyright files of every bundled or
+statically linked system library in its `licenses/` directory (see
+`licenses/README` inside the image).
+
+### Keeping third-party code up to date
+
+`third_party/upstream.json` pins each component's version and SHA-256 hash and
+lists the files that mention the version. The weekly
+`.github/workflows/upstream-updates.yml` workflow (also runnable manually):
+
+- checks for newer releases of NetHogs, libpcap (1.10 series), sharun and uruntime;
+- for each update, downloads and verifies the new source, re-applies the local
+  NetHogs patches, updates version references and hashes, builds and runs the
+  tests, then opens a pull request named `Update <name> to <version>` for
+  review (a draft if the build or tests fail, or an issue if the local patches
+  no longer apply). Update pull requests may only change `third_party/`,
+  `CMakeLists.txt`, `README.md` and `src/mainwindow.cpp`;
+- opens an issue when an idea-only project such as dnspeep changes. After
+  reviewing it, update its `reviewed` commit in `upstream.json` by hand.
+
+Nothing is merged automatically. Pull requests opened with the default
+workflow token do not trigger CI; add a fine-grained token with contents and
+pull-requests write access as the `UPSTREAM_PR_TOKEN` repository secret so the
+AppImage workflow runs on them. The same steps can be run locally:
+
+```sh
+python3 tools/update-third-party.py check
+python3 tools/update-third-party.py apply nethogs 0.9.1 --body pr-body.md
+```
 
 ## Build and test
 
@@ -94,7 +124,9 @@ container.
 ## AppImage
 
 `.github/workflows/appimage.yml` builds an x86_64 AppImage using sharun v0.8.1
-and uruntime v0.8.5, verifies their SHA-256 hashes, tests the source, and starts
+and uruntime v0.8.5 (downloaded and hash-checked by
+`tools/update-third-party.py fetch-tools` from the pins in
+`third_party/upstream.json`), tests the source, and starts
 the image as an unprivileged user under both X11 and headless Weston in a clean
 Ubuntu 22.04 container. A successful run uploads the image as a workflow
 artifact. Failures stop the workflow for investigation; it does not attempt
@@ -140,15 +172,23 @@ standalone DNS capture and attribution helpers and the old attribution policy.
 ## Optional Process Bandwidth monitoring
 
 The **Process Bandwidth** tab lists programs using the network, with PID, user,
-interface, current sent and received rates (averaged over a few seconds) and
-totals. Choose one interface or **All active interfaces** (non-loopback
-interfaces that are up). TCP is always measured. **Include UDP** also
-attributes UDP traffic such as QUIC and DNS; change it before starting.
-Traffic that cannot be matched to a socket appears as `unknown TCP`,
-`unknown UDP` or `unknown IP`. Loopback traffic is reported as sent because
-both endpoints are local. Idle processes and totals are kept, including across
-restarts, until you press **Clear**. Right-click to copy rows or a column, and
-use **Export** to save CSV or text.
+interface, current sent and received rates (averaged over a few seconds), totals
+and a **Traffic** bar. The bar compares each row's total traffic with the busiest
+row, split into received (solid) and sent (light), and is labelled with the row's
+share of all traffic. Choose one interface or **All active interfaces**
+(non-loopback interfaces that are up). TCP is always measured. **Include UDP**
+also attributes UDP traffic such as QUIC and DNS; change it before starting.
+
+Expand a row to see the remote IP addresses it exchanged data with. Connections
+to the same address on different ports are combined. **Group by program**
+combines processes with the same program name and user into one row; processes
+of different users stay separate. Traffic that cannot be matched to a socket
+appears as `unknown TCP` or `unknown UDP`. Sockets that NetHogs finds but cannot
+link to a running process, usually from short-lived programs such as DNS tools,
+are combined into **Unattributed sockets**. Loopback traffic is reported as sent
+because both endpoints are local. Idle processes and totals are kept, including
+across restarts, until you press **Clear**. Right-click to copy rows or a column,
+and use **Export** to save CSV or text (remote addresses are exported as extra rows).
 
 Starting requires one administrator authorization through the separate
 `org.netactview.bandwidth` polkit action. The `netactview-bandwidth` helper

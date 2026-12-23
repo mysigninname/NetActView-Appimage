@@ -23,6 +23,7 @@
 #include <QDBusVariant>
 #include <QTableView>
 #include <QTabWidget>
+#include <QTreeView>
 #include <QPushButton>
 #include <QCheckBox>
 #include <QComboBox>
@@ -183,7 +184,8 @@ private slots:
         MainWindow window;
         window.show();
         auto *tabs = window.findChild<QTabWidget *>();
-        auto *table = window.findChild<QTableView *>(QStringLiteral("bandwidthTable"));
+        auto *table = window.findChild<QTreeView *>(QStringLiteral("bandwidthTable"));
+        auto *group = window.findChild<QCheckBox *>(QStringLiteral("bandwidthGroup"));
         auto *filter = window.findChild<QLineEdit *>(QStringLiteral("bandwidthFilter"));
         auto *interface = window.findChild<QComboBox *>(QStringLiteral("bandwidthInterface"));
         auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
@@ -191,9 +193,11 @@ private slots:
         auto *clear = window.findChild<QPushButton *>(QStringLiteral("bandwidthClear"));
         auto *exportButton = window.findChild<QPushButton *>(QStringLiteral("bandwidthExport"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
-        QVERIFY(tabs && table && filter && interface && start && udp && clear && exportButton && status);
+        QVERIFY(tabs && table && group && filter && interface && start && udp && clear && exportButton && status);
+        QVERIFY(!group->isChecked());
         QCOMPARE(tabs->tabText(2), QStringLiteral("Process Bandwidth"));
-        QCOMPARE(table->model()->columnCount(), 10);
+        QCOMPARE(table->model()->columnCount(), 11);
+        QCOMPARE(table->model()->headerData(8, Qt::Horizontal).toString(), QStringLiteral("Traffic"));
         QCOMPARE(table->model()->headerData(0, Qt::Horizontal).toString(), QStringLiteral("Process"));
         QCOMPARE(table->model()->headerData(4, Qt::Horizontal).toString(), QStringLiteral("Sent"));
         QCOMPARE(table->model()->headerData(7, Qt::Horizontal).toString(), QStringLiteral("Total received"));
@@ -232,11 +236,12 @@ private slots:
             QSKIP("Requires installed helpers and a test pkexec");
         MainWindow window;
         window.show();
-        auto *table = window.findChild<QTableView *>(QStringLiteral("bandwidthTable"));
+        auto *table = window.findChild<QTreeView *>(QStringLiteral("bandwidthTable"));
         auto *interface = window.findChild<QComboBox *>(QStringLiteral("bandwidthInterface"));
         auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
-        QVERIFY(table && interface && start && status);
+        auto *group = window.findChild<QCheckBox *>(QStringLiteral("bandwidthGroup"));
+        QVERIFY(table && interface && start && status && group);
         QVERIFY2(start->isEnabled(), qPrintable(status->text()));
         const int loopback = interface->findData(QStringLiteral("lo"));
         QVERIFY(loopback > 0);
@@ -291,13 +296,33 @@ private slots:
         QVERIFY2(row >= 0, qPrintable(status->text()));
         QCOMPARE(table->model()->index(row, 2).data().toString(), QStringLiteral("root"));
         QCOMPARE(table->model()->index(row, 3).data().toString(), QStringLiteral("lo"));
-        QCOMPARE(table->model()->index(row, 8).data().toString(), QStringLiteral("Active"));
+        QCOMPARE(table->model()->index(row, 9).data().toString(), QStringLiteral("Active"));
         QVERIFY(table->model()->index(row, 6).data(Qt::UserRole).toULongLong() > 0);
+        QVERIFY(table->model()->index(row, 8).data().toString().endsWith(QLatin1Char('%')));
+        const QModelIndex process = table->model()->index(row, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(table->model()->rowCount(process) > 0, 5000);
+        QCOMPARE(table->model()->index(0, 0, process).data().toString(), QStringLiteral("127.0.0.1"));
+        QVERIFY(table->model()->index(0, 6, process).data(Qt::UserRole).toULongLong() > 0);
+
+        group->setChecked(true);
+        bool grouped = false;
+        for (int top = 0; top < table->model()->rowCount(); ++top) {
+            const QModelIndex name = table->model()->index(top, 0);
+            if (name.data().toString().startsWith(QStringLiteral("python")) ||
+                name.data().toString() == QStringLiteral("qt-ui-test")) {
+                grouped = table->model()->index(top, 2).data().toString() == QStringLiteral("root") &&
+                          table->model()->rowCount(name) > 0;
+            }
+        }
+        QVERIFY(grouped);
+        group->setChecked(false);
         confirm.stop();
         start->click();
         QTRY_COMPARE_WITH_TIMEOUT(start->text(), QStringLiteral("Start monitoring"), 5000);
         QCOMPARE(status->text(), QStringLiteral("Monitoring stopped."));
-        QCOMPARE(table->model()->index(row, 8).data().toString(), QStringLiteral("Stopped"));
+        const int stoppedRow = findRow();
+        QVERIFY(stoppedRow >= 0);
+        QCOMPARE(table->model()->index(stoppedRow, 9).data().toString(), QStringLiteral("Stopped"));
     }
 
     void csvEscapesUntrustedText()

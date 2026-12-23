@@ -42,8 +42,11 @@
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
 #include <QStatusBar>
+#include <QPainter>
+#include <QStyledItemDelegate>
 #include <QTableView>
 #include <QTemporaryDir>
+#include <QTreeView>
 #include <QTextStream>
 #include <QTimer>
 #include <QToolBar>
@@ -182,6 +185,59 @@ ConnectionSnapshot collectConnections()
     return result;
 }
 
+enum BandwidthColumn {
+    BandwidthProcess, BandwidthPid, BandwidthUser, BandwidthInterface, BandwidthSent, BandwidthReceived,
+    BandwidthTotalSent, BandwidthTotalReceived, BandwidthTraffic, BandwidthState, BandwidthProgram,
+    BandwidthColumnCount
+};
+constexpr int TrafficReceivedRole = Qt::UserRole + 1;
+constexpr int TrafficSentRole = Qt::UserRole + 2;
+constexpr int BandwidthKeyRole = Qt::UserRole + 3;
+
+// Draws a bar whose length is the row's total traffic relative to the busiest top-level
+// row, split into received and sent parts, labelled with the share of all traffic.
+class TrafficBarDelegate : public QStyledItemDelegate
+{
+public:
+    TrafficBarDelegate(const quint64 *maximum, QObject *parent)
+        : QStyledItemDelegate(parent), maximum(maximum) {}
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem base = option;
+        initStyleOption(&base, index);
+        const QString label = base.text;
+        base.text.clear();
+        const QWidget *widget = option.widget;
+        QStyle *style = widget ? widget->style() : QApplication::style();
+        style->drawControl(QStyle::CE_ItemViewItem, &base, painter, widget);
+        const quint64 received = index.data(TrafficReceivedRole).toULongLong();
+        const quint64 sent = index.data(TrafficSentRole).toULongLong();
+        const QRect area = option.rect.adjusted(2, 3, -2, -3);
+        if (*maximum > 0 && received + sent > 0 && area.width() > 0) {
+            const double scale = static_cast<double>(area.width()) / static_cast<double>(*maximum);
+            const int receivedWidth = static_cast<int>(received * scale + 0.5);
+            const int sentWidth = std::max(1, static_cast<int>((received + sent) * scale + 0.5)) - receivedWidth;
+            const QColor receivedColor = option.palette.color(QPalette::Highlight);
+            QColor sentColor = receivedColor;
+            sentColor.setAlpha(110);
+            painter->save();
+            painter->fillRect(QRect(area.left(), area.top(), receivedWidth, area.height()), receivedColor);
+            if (sentWidth > 0)
+                painter->fillRect(QRect(area.left() + receivedWidth, area.top(), sentWidth, area.height()), sentColor);
+            painter->restore();
+        }
+        painter->save();
+        painter->setPen(option.palette.color(option.state & QStyle::State_Selected
+                                                 ? QPalette::HighlightedText : QPalette::Text));
+        painter->drawText(option.rect.adjusted(4, 0, -4, 0), Qt::AlignRight | Qt::AlignVCenter, label);
+        painter->restore();
+    }
+
+private:
+    const quint64 *maximum;
+};
+
 bool trustedFile(const QString &path, bool executable)
 {
     const QByteArray absolute = QFile::encodeName(path);
@@ -265,10 +321,11 @@ MainWindow::MainWindow()
       dnsAttribution(new QCheckBox(tr("Use eBPF process attribution"), this)),
       dnsStatus(new QLabel(tr("Capture stopped. No DNS packets are recorded."), this)),
       bandwidthMonitor(new QProcess(this)), bandwidthModel(new QStandardItemModel(this)),
-      bandwidthProxy(new QSortFilterProxyModel(this)), bandwidthTable(new QTableView(this)),
+      bandwidthProxy(new QSortFilterProxyModel(this)), bandwidthTable(new QTreeView(this)),
       bandwidthFilter(new QLineEdit(this)), bandwidthInterface(new QComboBox(this)),
       bandwidthStart(new QPushButton(tr("Start monitoring"), this)),
       bandwidthUdp(new QCheckBox(tr("Include UDP"), this)),
+      bandwidthGroup(new QCheckBox(tr("Group by program"), this)),
       bandwidthStatus(new QLabel(tr("Monitoring stopped."), this)),
       theme(new ThemeManager(this)),
       helperAction(nullptr), dnsAction(nullptr), autoRefreshAction(nullptr),
@@ -328,7 +385,7 @@ MainWindow::MainWindow()
     dnsTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     dnsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     dnsTable->horizontalHeader()->setStretchLastSection(true);
-    for (auto *view : {table, dnsTable, bandwidthTable}) {
+    for (QAbstractItemView *view : std::initializer_list<QAbstractItemView *>{table, dnsTable, bandwidthTable}) {
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QTableView::customContextMenuRequested, this,
                 [this, view](const QPoint &position) { contextMenu(view, position); });
@@ -375,20 +432,41 @@ MainWindow::MainWindow()
 
     bandwidthModel->setHorizontalHeaderLabels({
         tr("Process"), tr("PID"), tr("User"), tr("Interface"), tr("Sent"), tr("Received"),
-        tr("Total sent"), tr("Total received"), tr("State"), tr("Program")
+        tr("Total sent"), tr("Total received"), tr("Traffic"), tr("State"), tr("Program")
     });
+    bandwidthModel->horizontalHeaderItem(BandwidthTraffic)->setToolTip(
+        tr("Total traffic compared with the busiest row: received (solid) and sent (light). "
+           "The percentage is the share of all traffic."));
     bandwidthProxy->setSourceModel(bandwidthModel);
     bandwidthProxy->setSortRole(Qt::UserRole);
     bandwidthProxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
     bandwidthProxy->setFilterKeyColumn(-1);
+    bandwidthProxy->setRecursiveFilteringEnabled(true);
+    bandwidthProxy->setAutoAcceptChildRows(true);
     bandwidthTable->setModel(bandwidthProxy);
     bandwidthTable->setObjectName(QStringLiteral("bandwidthTable"));
     bandwidthTable->setSortingEnabled(true);
-    bandwidthTable->sortByColumn(5, Qt::DescendingOrder);
+    bandwidthTable->sortByColumn(BandwidthTraffic, Qt::DescendingOrder);
     bandwidthTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     bandwidthTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     bandwidthTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    bandwidthTable->horizontalHeader()->setStretchLastSection(true);
+    bandwidthTable->setUniformRowHeights(true);
+    bandwidthTable->setAllColumnsShowFocus(true);
+    bandwidthTable->header()->setStretchLastSection(true);
+    bandwidthTable->setItemDelegateForColumn(BandwidthTraffic,
+                                             new TrafficBarDelegate(&bandwidthMaximum, bandwidthTable));
+    bandwidthTable->setColumnWidth(BandwidthProcess, 220);
+    bandwidthTable->setColumnWidth(BandwidthTraffic, 160);
+    bandwidthGroup->setObjectName(QStringLiteral("bandwidthGroup"));
+    bandwidthGroup->setToolTip(tr("Combine processes with the same program name and user into one row."));
+    bandwidthSyncTimer.setSingleShot(true);
+    bandwidthSyncTimer.setInterval(250);
+    connect(&bandwidthSyncTimer, &QTimer::timeout, this, &MainWindow::syncBandwidthModel);
+    connect(bandwidthGroup, &QCheckBox::toggled, this, [this] {
+        bandwidthItems.clear();
+        bandwidthModel->removeRows(0, bandwidthModel->rowCount());
+        syncBandwidthModel();
+    });
     bandwidthFilter->setObjectName(QStringLiteral("bandwidthFilter"));
     bandwidthFilter->setPlaceholderText(tr("Search processes, users or interfaces"));
     bandwidthFilter->setMaxLength(1024);
@@ -415,6 +493,7 @@ MainWindow::MainWindow()
     bandwidthControlLayout->addWidget(bandwidthInterface);
     bandwidthControlLayout->addWidget(bandwidthStart);
     bandwidthControlLayout->addWidget(bandwidthUdp);
+    bandwidthControlLayout->addWidget(bandwidthGroup);
     bandwidthControlLayout->addWidget(clearBandwidth);
     bandwidthControlLayout->addWidget(exportBandwidth);
     bandwidthLayout->addWidget(bandwidthStatus);
@@ -431,10 +510,7 @@ MainWindow::MainWindow()
         updateBandwidthControls();
     });
     connect(clearBandwidth, &QPushButton::clicked, this, &MainWindow::clearBandwidthData);
-    connect(exportBandwidth, &QPushButton::clicked, this, [this] {
-        exportTable(bandwidthProxy, tr("Export Process Bandwidth"),
-                    tr("There are no Process Bandwidth rows to export."));
-    });
+    connect(exportBandwidth, &QPushButton::clicked, this, &MainWindow::exportBandwidth);
     connect(bandwidthMonitor, &QProcess::stateChanged, this, [this] { updateBandwidthControls(); });
     connect(bandwidthMonitor, &QProcess::readyReadStandardOutput, this, &MainWindow::readBandwidth);
     connect(bandwidthMonitor, &QProcess::readyReadStandardError, this, [this] {
@@ -489,8 +565,9 @@ MainWindow::MainWindow()
     file->addAction(tr("Quit"), this, &QWidget::close, QKeySequence::Quit);
     auto *edit = menuBar()->addMenu(tr("&Edit"));
     edit->addAction(tr("Copy selected rows"), this, [this, dnsPage, bandwidthPage] {
-        copySelected(tabs->currentWidget() == dnsPage ? dnsTable
-                     : tabs->currentWidget() == bandwidthPage ? bandwidthTable : table);
+        copySelected(tabs->currentWidget() == dnsPage ? static_cast<QAbstractItemView *>(dnsTable)
+                     : tabs->currentWidget() == bandwidthPage ? static_cast<QAbstractItemView *>(bandwidthTable)
+                     : table);
     }, QKeySequence::Copy);
     auto *refreshAction = edit->addAction(tr("Refresh"), this, &MainWindow::refresh, QKeySequence::Refresh);
     autoRefreshAction = edit->addAction(tr("Automatic refresh"));
@@ -613,8 +690,16 @@ MainWindow::MainWindow()
                "and runs as your user. It stops when you press Stop or close NetactView.\n\n"
                "TCP is always measured. Include UDP also attributes UDP traffic such as QUIC; "
                "change it before starting. Traffic that cannot be matched to a socket is shown "
-               "as unknown TCP, unknown UDP or unknown IP. Process names come from each program's "
-               "command line, so they may be paths or names chosen by the program.\n\n"
+               "as unknown TCP or unknown UDP. Sockets that cannot be linked to a running process, "
+               "usually from short-lived programs, are combined as Unattributed sockets. Process "
+               "names come from each program's command line, so they may be paths or names chosen "
+               "by the program.\n\n"
+               "Expand a row to see the remote addresses it exchanged data with; connections to "
+               "the same address on different ports are combined. Group by program combines "
+               "processes with the same program name and user. The Traffic bar compares each "
+               "row's total with the busiest row (received solid, sent light) and shows its share "
+               "of all traffic. Remote address rates are measured each second; process rates are "
+               "averaged over a few seconds.\n\n"
                "Use Edit > Install or update privileged helpers to install the bandwidth helper "
                "together with the other helpers. Data is held in memory and is only saved if you "
                "explicitly export it."));
@@ -694,6 +779,7 @@ MainWindow::MainWindow()
     if (intervalIndex >= 0)
         interval->setCurrentIndex(intervalIndex);
     savePath = settings.value(QStringLiteral("file/savePath")).toString();
+    bandwidthGroup->setChecked(settings.value(QStringLiteral("bandwidth/groupByProgram"), false).toBool());
     timer->setInterval(interval->currentData().toInt());
     autoRefreshAction->setChecked(settings.value(QStringLiteral("refresh/enabled"), true).toBool());
     if (settings.status() != QSettings::NoError) {
@@ -742,6 +828,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     settings.setValue(QStringLiteral("refresh/interval"), interval->currentData());
     settings.setValue(QStringLiteral("refresh/enabled"), autoRefreshAction->isChecked());
     settings.setValue(QStringLiteral("file/savePath"), savePath);
+    settings.setValue(QStringLiteral("bandwidth/groupByProgram"), bandwidthGroup->isChecked());
     settings.sync();
     if (settings.status() != QSettings::NoError)
         QMessageBox::warning(this, tr("Settings error"), tr("Could not save application settings."));
@@ -1441,15 +1528,7 @@ void MainWindow::stopBandwidth()
             bandwidthMonitor->waitForFinished(1000);
         }
     }
-    for (auto it = bandwidthItems.cbegin(); it != bandwidthItems.cend(); ++it) {
-        const int row = it.value()->row();
-        for (int col : {4, 5}) {
-            bandwidthModel->item(row, col)->setText(bandwidth::formatRate(0));
-            bandwidthModel->item(row, col)->setData(0.0, Qt::UserRole);
-        }
-        bandwidthModel->item(row, 8)->setText(tr("Stopped"));
-        bandwidthModel->item(row, 8)->setData(tr("Stopped"), Qt::UserRole);
-    }
+    syncBandwidthModel();
     bandwidthStatus->setText(tr("Monitoring stopped."));
     stoppingBandwidth = false;
     updateBandwidthControls();
@@ -1516,8 +1595,8 @@ void MainWindow::readBandwidth()
         bandwidthFailed(tr("The bandwidth helper returned an oversized record."));
         return;
     }
-    for (const QString &key : std::as_const(changed))
-        updateBandwidthRow(key);
+    if (!changed.isEmpty() && !bandwidthSyncTimer.isActive())
+        bandwidthSyncTimer.start();
     if (bandwidthTracker.overflowed())
         bandwidthStatus->setText(tr("Monitoring %1. The process limit was reached; new processes are not shown.")
                                      .arg(bandwidthInterface->currentText()));
@@ -1536,41 +1615,185 @@ QString MainWindow::userName(quint32 uid)
     return name;
 }
 
-void MainWindow::updateBandwidthRow(const QString &key)
+namespace {
+void setBandwidthCell(QStandardItem *item, const QString &text, const QVariant &sort)
 {
-    const auto found = bandwidthTracker.rows().constFind(key);
-    if (found == bandwidthTracker.rows().constEnd())
-        return;
-    const bandwidth::Row &data = *found;
-    QStandardItem *first = bandwidthItems.value(key);
-    if (!first) {
-        QList<QStandardItem *> items;
-        for (int col = 0; col < bandwidthModel->columnCount(); ++col)
-            items << new QStandardItem;
-        first = items.first();
-        bandwidthModel->appendRow(items);
-        bandwidthItems.insert(key, first);
-    }
-    const int row = first->row();
-    const bool unknown = data.pid == 0;
-    const QString state = data.active ? tr("Active") : tr("Idle");
-    auto set = [this, row](int col, const QString &text, const QVariant &sort) {
-        QStandardItem *item = bandwidthModel->item(row, col);
-        if (item->text() != text)
-            item->setText(text);
+    if (item->text() != text)
+        item->setText(text);
+    if (item->data(Qt::UserRole) != sort)
         item->setData(sort, Qt::UserRole);
+}
+
+void setTrafficCells(const QList<QStandardItem *> &cells, const bandwidth::Traffic &traffic, quint64 allTraffic)
+{
+    setBandwidthCell(cells[BandwidthSent], bandwidth::formatRate(traffic.sentRate), traffic.sentRate);
+    setBandwidthCell(cells[BandwidthReceived], bandwidth::formatRate(traffic.receivedRate), traffic.receivedRate);
+    setBandwidthCell(cells[BandwidthTotalSent], bandwidth::formatBytes(traffic.sent),
+                     QVariant::fromValue<qulonglong>(traffic.sent));
+    setBandwidthCell(cells[BandwidthTotalReceived], bandwidth::formatBytes(traffic.received),
+                     QVariant::fromValue<qulonglong>(traffic.received));
+    const quint64 total = traffic.sent + traffic.received;
+    const double share = allTraffic ? 100.0 * static_cast<double>(total) / static_cast<double>(allTraffic) : 0;
+    QStandardItem *bar = cells[BandwidthTraffic];
+    setBandwidthCell(bar, QStringLiteral("%1%").arg(share, 0, 'f', share > 0 && share < 10 ? 1 : 0),
+                     QVariant::fromValue<qulonglong>(total));
+    bar->setData(QVariant::fromValue<qulonglong>(traffic.received), TrafficReceivedRole);
+    bar->setData(QVariant::fromValue<qulonglong>(traffic.sent), TrafficSentRole);
+    bar->setToolTip(QObject::tr("Received %1, sent %2")
+                        .arg(bandwidth::formatBytes(traffic.received), bandwidth::formatBytes(traffic.sent)));
+}
+
+QList<QStandardItem *> rowCells(QStandardItem *first)
+{
+    QList<QStandardItem *> cells;
+    QStandardItem *parent = first->parent();
+    for (int col = 0; col < BandwidthColumnCount; ++col)
+        cells << (parent ? parent->child(first->row(), col)
+                         : first->model()->item(first->row(), col));
+    return cells;
+}
+
+QList<QStandardItem *> newRow()
+{
+    QList<QStandardItem *> cells;
+    for (int col = 0; col < BandwidthColumnCount; ++col)
+        cells << new QStandardItem;
+    return cells;
+}
+}
+
+void MainWindow::syncBandwidthModel()
+{
+    bandwidthSyncTimer.stop();
+    const QVector<bandwidth::Group> groups =
+        bandwidth::groupRows(bandwidthTracker.rows(), bandwidthGroup->isChecked());
+    quint64 allTraffic = 0, maximum = 0;
+    for (const auto &group : groups) {
+        const quint64 total = group.traffic.sent + group.traffic.received;
+        allTraffic += total;
+        maximum = std::max(maximum, total);
+    }
+    bandwidthMaximum = maximum;
+    const bool running = bandwidthStart->isChecked();
+    QSet<QString> present;
+    for (const auto &group : groups) {
+        present.insert(group.key);
+        QStandardItem *first = bandwidthItems.value(group.key);
+        if (!first) {
+            const QList<QStandardItem *> cells = newRow();
+            bandwidthModel->appendRow(cells);
+            first = cells.first();
+            first->setData(group.key, BandwidthKeyRole);
+            bandwidthItems.insert(group.key, first);
+        }
+        const QList<QStandardItem *> cells = rowCells(first);
+        const bool unattributed = group.name == QLatin1String(bandwidth::Tracker::unattributedName);
+        const QString name = unattributed ? tr("Unattributed sockets") : group.name;
+        setBandwidthCell(cells[BandwidthProcess], name, name.toCaseFolded());
+        first->setToolTip(unattributed
+            ? tr("Sockets that could not be linked to a process, usually from short-lived programs.")
+            : group.paths.join(QLatin1Char('\n')));
+        QString pids;
+        if (group.pids.size() == 1)
+            pids = QString::number(group.pids.first());
+        else if (group.pids.size() > 1)
+            pids = tr("%n processes", nullptr, group.pids.size());
+        setBandwidthCell(cells[BandwidthPid], pids, group.pids.isEmpty() ? 0 : group.pids.first());
+        QStringList pidList;
+        for (qint64 pid : group.pids) pidList << QString::number(pid);
+        cells[BandwidthPid]->setToolTip(group.pids.size() > 1 ? pidList.join(QStringLiteral(", ")) : QString());
+        const QString user = group.unknown ? QString() : userName(group.uid);
+        setBandwidthCell(cells[BandwidthUser], user, user);
+        const QString devices = group.devices.join(QStringLiteral(", "));
+        setBandwidthCell(cells[BandwidthInterface], devices, devices);
+        setTrafficCells(cells, group.traffic, allTraffic);
+        const QString state = !running ? tr("Stopped") : group.active ? tr("Active") : tr("Idle");
+        setBandwidthCell(cells[BandwidthState], state, state);
+        const QString program = unattributed ? QString()
+            : group.paths.size() == 1 ? group.paths.first() : tr("%n programs", nullptr, group.paths.size());
+        setBandwidthCell(cells[BandwidthProgram], program, program);
+        cells[BandwidthProgram]->setToolTip(group.paths.size() > 1 ? group.paths.join(QLatin1Char('\n')) : QString());
+
+        QHash<QString, QStandardItem *> children;
+        for (int row = 0; row < first->rowCount(); ++row)
+            children.insert(first->child(row, 0)->data(BandwidthKeyRole).toString(), first->child(row, 0));
+        for (auto it = group.remotes.cbegin(); it != group.remotes.cend(); ++it) {
+            QStandardItem *child = children.take(it.key());
+            if (!child) {
+                const QList<QStandardItem *> childCells = newRow();
+                first->appendRow(childCells);
+                child = childCells.first();
+                child->setData(it.key(), BandwidthKeyRole);
+            }
+            const QList<QStandardItem *> childCells = rowCells(child);
+            const bool other = it.key() == QLatin1String("other");
+            const QString address = other ? tr("Other addresses") : it.key();
+            setBandwidthCell(childCells[BandwidthProcess], address, other ? QStringLiteral("~") : address);
+            child->setToolTip(other ? tr("Remote addresses beyond the per-row limit.")
+                                    : tr("Remote address %1 (all ports)").arg(it.key()));
+            setTrafficCells(childCells, *it, allTraffic);
+        }
+        for (QStandardItem *stale : std::as_const(children))
+            first->removeRow(stale->row());
+    }
+    for (auto it = bandwidthItems.begin(); it != bandwidthItems.end();) {
+        if (present.contains(it.key())) {
+            ++it;
+            continue;
+        }
+        bandwidthModel->removeRow((*it)->row());
+        it = bandwidthItems.erase(it);
+    }
+    bandwidthTable->viewport()->update();
+}
+
+void MainWindow::exportBandwidth()
+{
+    if (bandwidthProxy->rowCount() == 0) {
+        QMessageBox::information(this, tr("Nothing to export"), tr("There are no Process Bandwidth rows to export."));
+        return;
+    }
+    const QString name = QFileDialog::getSaveFileName(this, tr("Export Process Bandwidth"),
+                                                       QString(), tr("CSV files (*.csv);;Text files (*.txt)"));
+    if (name.isEmpty())
+        return;
+    QSaveFile file(name.endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive) ||
+                           name.endsWith(QStringLiteral(".csv"), Qt::CaseInsensitive)
+                       ? name : name + QStringLiteral(".csv"));
+    if (!file.open(QIODevice::WriteOnly)) {
+        QMessageBox::critical(this, tr("Export failed"), file.errorString());
+        return;
+    }
+    QTextStream out(&file);
+    const bool csv = !file.fileName().endsWith(QStringLiteral(".txt"), Qt::CaseInsensitive);
+    auto write = [&](QStringList values) {
+        if (csv)
+            for (QString &value : values) value = csvField(value);
+        out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
     };
-    set(0, bandwidth::programName(data.name), bandwidth::programName(data.name).toCaseFolded());
-    first->setToolTip(data.name);
-    set(1, unknown ? QString() : QString::number(data.pid), data.pid);
-    set(2, unknown ? QString() : userName(data.uid), unknown ? QString() : userName(data.uid));
-    set(3, data.device, data.device);
-    set(4, bandwidth::formatRate(data.sentRate), data.sentRate);
-    set(5, bandwidth::formatRate(data.receivedRate), data.receivedRate);
-    set(6, bandwidth::formatBytes(data.sent), QVariant::fromValue<qulonglong>(data.sent));
-    set(7, bandwidth::formatBytes(data.received), QVariant::fromValue<qulonglong>(data.received));
-    set(8, state, state);
-    set(9, data.name, data.name);
+    QStringList headers;
+    for (int col = 0; col < BandwidthColumnCount; ++col)
+        headers << bandwidthProxy->headerData(col, Qt::Horizontal).toString();
+    headers << tr("Remote address");
+    write(headers);
+    for (int row = 0; row < bandwidthProxy->rowCount(); ++row) {
+        const QModelIndex parent = bandwidthProxy->index(row, 0);
+        QStringList values;
+        for (int col = 0; col < BandwidthColumnCount; ++col)
+            values << bandwidthProxy->index(row, col).data().toString();
+        write(values + QStringList{QString()});
+        // Remote address rows repeat the program details so each line stands alone.
+        for (int child = 0; child < bandwidthProxy->rowCount(parent); ++child) {
+            QStringList remote = values;
+            for (int col : {BandwidthSent, BandwidthReceived, BandwidthTotalSent, BandwidthTotalReceived,
+                            BandwidthTraffic})
+                remote[col] = bandwidthProxy->index(child, col, parent).data().toString();
+            write(remote + QStringList{bandwidthProxy->index(child, 0, parent).data().toString()});
+        }
+    }
+    out.flush();
+    if (out.status() != QTextStream::Ok || !file.commit())
+        QMessageBox::critical(this, tr("Export failed"), file.errorString());
 }
 
 void MainWindow::clearBandwidthData()
@@ -1578,6 +1801,7 @@ void MainWindow::clearBandwidthData()
     bandwidthTracker.clear();
     bandwidthItems.clear();
     bandwidthModel->removeRows(0, bandwidthModel->rowCount());
+    bandwidthMaximum = 0;
 }
 
 void MainWindow::helperFailed(const QString &message)
@@ -1697,15 +1921,29 @@ void MainWindow::saveData(bool ask)
     }
 }
 
-void MainWindow::copySelected(QTableView *view)
+namespace {
+QHeaderView *columnHeader(QAbstractItemView *view)
 {
-    const QModelIndexList rows = view->selectionModel()->selectedRows();
+    if (auto *tableView = qobject_cast<QTableView *>(view))
+        return tableView->horizontalHeader();
+    return static_cast<QTreeView *>(view)->header();
+}
+}
+
+void MainWindow::copySelected(QAbstractItemView *view)
+{
+    QModelIndexList rows = view->selectionModel()->selectedRows();
+    // Selection order follows clicks; copy in the order rows are shown.
+    std::sort(rows.begin(), rows.end(), [view](const QModelIndex &a, const QModelIndex &b) {
+        return view->visualRect(a).top() < view->visualRect(b).top();
+    });
+    QHeaderView *header = columnHeader(view);
     QStringList lines;
     for (const QModelIndex &index : rows) {
         QStringList values;
-        for (int visual = 0; visual < view->horizontalHeader()->count(); ++visual) {
-            const int col = view->horizontalHeader()->logicalIndex(visual);
-            if (!view->isColumnHidden(col))
+        for (int visual = 0; visual < header->count(); ++visual) {
+            const int col = header->logicalIndex(visual);
+            if (!header->isSectionHidden(col))
                 values << index.siblingAtColumn(col).data().toString();
         }
         lines << values.join(QLatin1Char('\t'));
@@ -1713,7 +1951,7 @@ void MainWindow::copySelected(QTableView *view)
     QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
 }
 
-void MainWindow::copyColumn(QTableView *view, int column)
+void MainWindow::copyColumn(QAbstractItemView *view, int column)
 {
     QStringList values;
     for (const QModelIndex &index : view->selectionModel()->selectedRows())
@@ -1721,13 +1959,13 @@ void MainWindow::copyColumn(QTableView *view, int column)
     QApplication::clipboard()->setText(values.join(QLatin1Char('\n')));
 }
 
-void MainWindow::contextMenu(QTableView *view, const QPoint &position)
+void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
 {
     const QModelIndex index = view->indexAt(position);
     if (!index.isValid())
         return;
-    if (!view->selectionModel()->isRowSelected(index.row(), QModelIndex()))
-        view->selectRow(index.row());
+    if (!view->selectionModel()->isRowSelected(index.row(), index.parent()))
+        view->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     QMenu menu(this);
     menu.addAction(tr("Copy selected rows"), this, [this, view] { copySelected(view); });
     menu.addAction(tr("Copy column"), this, [this, view, column = index.column()] {

@@ -83,6 +83,82 @@ int main()
     check(tracker.rows().value(key).sent == 10 && tracker.rows().value(key).received == 2,
           "count only traffic after clear for active records");
 
+    // Remote addresses: parsing and validation.
+    const auto remote = parse("{\"event\":\"remote\",\"id\":5,\"address\":\"192.168.8.1\",\"sent\":10,"
+                              "\"received\":20,\"sentRate\":1,\"receivedRate\":2}");
+    check(remote.kind == bandwidth::Event::Remote && remote.name == QLatin1String("192.168.8.1") &&
+          remote.sent == 10 && remote.received == 20, "parse remote address record");
+    check(parse("{\"event\":\"remote\",\"id\":5,\"address\":\"2001:db8::1\",\"sent\":1,\"received\":1,"
+                "\"sentRate\":0,\"receivedRate\":0}").name == QLatin1String("2001:db8::1"), "parse IPv6 remote");
+    check(parse("{\"event\":\"remote\",\"id\":5,\"address\":\"other\",\"sent\":1,\"received\":1,"
+                "\"sentRate\":0,\"receivedRate\":0}").name == QLatin1String("other"), "parse overflow bucket");
+    for (const char *bad : {"192.168.8.1:53", "host.example", "<b>x</b>", "1.2.3.4 ", "2001:DB8::1"})
+        check(rejects(QStringLiteral("{\"event\":\"remote\",\"id\":5,\"address\":\"%1\",\"sent\":1,"
+                                     "\"received\":1,\"sentRate\":0,\"receivedRate\":0}")
+                          .arg(QLatin1String(bad)).toUtf8()), "reject non-canonical remote addresses");
+
+    auto remoteEvent = [](int id, const char *address, quint64 sent, quint64 received) {
+        return parse(QStringLiteral("{\"event\":\"remote\",\"id\":%1,\"address\":\"%2\",\"sent\":%3,"
+                                    "\"received\":%4,\"sentRate\":8,\"receivedRate\":9}")
+                         .arg(id).arg(QLatin1String(address)).arg(sent).arg(received).toUtf8().constData());
+    };
+    bandwidth::Tracker remotes;
+    const QString firefox = remotes.apply(parse(set(1, "/usr/bin/firefox", 50, 100, 100).constData()));
+    remotes.apply(remoteEvent(1, "192.0.2.1", 60, 70));
+    remotes.apply(remoteEvent(1, "192.0.2.2", 40, 30));
+    check(remotes.rows().value(firefox).remotes.size() == 2 &&
+          remotes.rows().value(firefox).remotes.value("192.0.2.1").received == 70, "record remote addresses");
+    check(remotes.apply(remoteEvent(99, "192.0.2.1", 1, 1)).isEmpty(), "ignore remotes of unknown records");
+    remotes.apply(parse("{\"event\":\"remove\",\"id\":1}"));
+    check(remotes.rows().value(firefox).remotes.value("192.0.2.1").receivedRate == 0, "idle remotes after removal");
+    remotes.apply(parse(set(2, "/usr/bin/firefox", 50, 5, 5).constData()));
+    remotes.apply(remoteEvent(2, "192.0.2.1", 5, 5));
+    check(remotes.rows().value(firefox).remotes.value("192.0.2.1").sent == 65,
+          "keep remote totals when NetHogs recreates a record");
+    remotes.clear();
+    remotes.apply(remoteEvent(2, "192.0.2.1", 8, 9));
+    check(remotes.rows().value(firefox).remotes.value("192.0.2.1").sent == 3 &&
+          !remotes.rows().value(firefox).remotes.contains("192.0.2.2"),
+          "count remote traffic after clear only");
+
+    // Sockets NetHogs cannot link to a process share one row, broken down by remote address.
+    bandwidth::Tracker sockets;
+    const QString first = sockets.apply(parse(set(1, "192.168.8.145:45158-192.168.8.1:53", 0, 200, 300).constData()));
+    const QString second = sockets.apply(parse(set(2, "192.168.8.145:51877-192.168.8.1:53", 0, 20, 30).constData()));
+    const QString unknownTcp = sockets.apply(parse(set(3, "unknown TCP", 0, 1, 1).constData()));
+    check(first == second && first != unknownTcp && sockets.rows().size() == 2, "merge unattributed sockets");
+    sockets.apply(remoteEvent(1, "192.168.8.1", 200, 300));
+    sockets.apply(remoteEvent(2, "192.168.8.1", 20, 30));
+    const bandwidth::Row merged = sockets.rows().value(first);
+    check(merged.name == QLatin1String(bandwidth::Tracker::unattributedName) && merged.sent == 220 &&
+          merged.received == 330 && merged.remotes.size() == 1 &&
+          merged.remotes.value("192.168.8.1").received == 330, "ignore ports when combining sockets");
+    sockets.apply(parse("{\"event\":\"remove\",\"id\":1}"));
+    check(sockets.rows().value(first).active && sockets.rows().value(first).sent == 220,
+          "row stays active while another socket is live");
+    sockets.endSession();
+    check(!sockets.rows().value(first).active && sockets.rows().value(first).sentRate == 0, "end session");
+
+    // Grouping by program keeps users apart and never merges unknown traffic with programs.
+    bandwidth::Tracker programs;
+    programs.apply(parse(set(1, "/tmp/.mount_a/usr/bin/falkon", 10, 1, 2).constData()));
+    programs.apply(parse(set(2, "/tmp/.mount_b/usr/bin/falkon", 11, 3, 4).constData()));
+    programs.apply(parse(set(3, "/usr/bin/falkon", 12, 5, 6).replace("\"uid\":1000", "\"uid\":0").constData()));
+    programs.apply(parse(set(4, "unknown TCP", 0, 7, 8).constData()));
+    programs.apply(remoteEvent(1, "192.0.2.1", 1, 2));
+    programs.apply(remoteEvent(2, "192.0.2.1", 3, 4));
+    check(bandwidth::groupRows(programs.rows(), false).size() == 4, "one row per process when not grouped");
+    const auto grouped = bandwidth::groupRows(programs.rows(), true);
+    check(grouped.size() == 3, "group by program name and user");
+    bool foundGroup = false;
+    for (const auto &group : grouped) {
+        if (group.name == QLatin1String("falkon") && group.uid == 1000) {
+            foundGroup = group.pids.size() == 2 && group.paths.size() == 2 && group.traffic.sent == 4 &&
+                         group.traffic.received == 6 && group.remotes.value("192.0.2.1").received == 6;
+        }
+    }
+    check(foundGroup, "sum processes and remote addresses in a group");
+
     bandwidth::Tracker limited;
     for (int i = 1; i <= bandwidth::Tracker::maximumRows; ++i)
         limited.apply(parse(set(i, "p", i, 1, 1).constData()));

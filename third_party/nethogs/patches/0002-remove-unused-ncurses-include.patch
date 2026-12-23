@@ -1,0 +1,10 @@
+--- a/process.cpp
++++ b/process.cpp
+@@ -21,7 +21,6 @@
+  */
+ 
+ #include <iostream>
+-#include <ncurses.h>
+ #include <set>
+ #include <string>
+ #include <strings.h>

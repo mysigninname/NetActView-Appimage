@@ -77,6 +77,8 @@ public:
   bool operator<(const Packet &other) const;
   /* returns '1.2.3.4:5-1.2.3.4:6'-style string */
   char *gethashstring();
+  /* NetactView: address family of this packet (AF_INET or AF_INET6) */
+  short int getFamily() const { return sa_family; }
 
 private:
   direction dir;

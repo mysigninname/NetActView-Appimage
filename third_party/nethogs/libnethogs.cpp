@@ -22,6 +22,10 @@ extern Process *unknownip;
 // The self_pipe is used to interrupt the select() in the main loop
 static std::pair<int, int> self_pipe = std::make_pair(-1, -1);
 
+/* NetactView: optional hook called on every refresh for each live process,
+ * after stale connections have been removed. */
+void (*netactview_process_hook)(int record_id, Process *process) = NULL;
+
 static bool monitor_run_flag = false;
 typedef std::map<void *, NethogsMonitorRecord> NethogsRecordMap;
 static NethogsRecordMap monitor_record_map;
@@ -255,6 +259,9 @@ static void nethogsmonitor_handle_update(NethogsMonitorCallback cb) {
 
       if (data_change) {
         (*cb)(NETHOGS_APP_ACTION_SET, &data);
+      }
+      if (netactview_process_hook) {
+        netactview_process_hook(data.record_id, curproc->getVal());
       }
 
       // next

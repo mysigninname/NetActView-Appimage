@@ -19,7 +19,9 @@ extern "C" {
 class QLineEdit;
 class QSortFilterProxyModel;
 class QStandardItemModel;
+class QAbstractItemView;
 class QTableView;
+class QTreeView;
 class QTimer;
 class QLabel;
 class QAction;
@@ -84,7 +86,7 @@ private:
     void refresh();
     void showSnapshot();
     void renderSnapshot();
-    void copySelected(QTableView *view);
+    void copySelected(QAbstractItemView *view);
     void startHelper();
     void stopHelper();
     void readHelper();
@@ -93,8 +95,8 @@ private:
     void scheduleHostLookups();
     void updateHistory(const ConnectionSnapshot &snapshot);
     void saveData(bool ask);
-    void copyColumn(QTableView *view, int column);
-    void contextMenu(QTableView *view, const QPoint &position);
+    void copyColumn(QAbstractItemView *view, int column);
+    void contextMenu(QAbstractItemView *view, const QPoint &position);
     void addConnectionFilterActions(QMenu &menu, const QModelIndex &index);
     void updateFilter();
     void startDnsCapture();
@@ -116,7 +118,8 @@ private:
     void readBandwidth();
     void bandwidthFailed(const QString &message);
     void updateBandwidthControls();
-    void updateBandwidthRow(const QString &key);
+    void syncBandwidthModel();
+    void exportBandwidth();
     void clearBandwidthData();
     QString userName(quint32 uid);
 
@@ -144,11 +147,14 @@ private:
     QProcess *bandwidthMonitor;
     QStandardItemModel *bandwidthModel;
     QSortFilterProxyModel *bandwidthProxy;
-    QTableView *bandwidthTable;
+    QTreeView *bandwidthTable;
     QLineEdit *bandwidthFilter;
     QComboBox *bandwidthInterface;
     QPushButton *bandwidthStart;
     QCheckBox *bandwidthUdp;
+    QCheckBox *bandwidthGroup;
+    QTimer bandwidthSyncTimer;
+    quint64 bandwidthMaximum = 0;
     QLabel *bandwidthStatus;
     bandwidth::Tracker bandwidthTracker;
     QHash<QString, QStandardItem *> bandwidthItems;

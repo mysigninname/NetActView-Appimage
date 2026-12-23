@@ -17,6 +17,12 @@ Python bindings and build files are omitted. Local changes:
   nethogsmonitor_init() instead of looping forever.
 - process.cpp: remove the unused <ncurses.h> include so the library builds
   without ncurses headers.
+- libnethogs.cpp, packet.h: add netactview_process_hook, called for each live
+  process on every refresh, and Packet::getFamily(), so the helper can report
+  traffic per remote address.
+
+The changes are kept as patches in patches/ so tools/update-third-party.py can
+reapply them to new upstream releases.
 
 To update, replace these files with the same files from a new release, reapply
 the changes above, update the version in CMakeLists.txt and this file, and run
