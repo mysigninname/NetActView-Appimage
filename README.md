@@ -38,6 +38,26 @@ Estonian, Italian, Portuguese, Romanian and Russian; new or unmatched strings
 remain in English. This is not yet a complete feature-parity or security audit
 of the legacy application.
 
+## Acknowledgements and third-party code
+
+NetactView builds on the work of these open-source projects. Thank you to
+their authors and contributors.
+
+| Project | Used for | How it is used | License |
+| --- | --- | --- | --- |
+| [Net Activity Viewer](https://netactview.sourceforge.net/) by Mihai Varzaru | The original application | Connections backend, filters and translations reused from `legacy/` | GPL-2.0-or-later |
+| [NetHogs](https://github.com/raboof/nethogs) | Process Bandwidth tab | NetHogs 0.9.0 library sources bundled in `third_party/nethogs` | GPL-2.0 (upstream `COPYING`; most files also allow later versions) |
+| [dnspeep](https://github.com/jvns/dnspeep) by Julia Evans | DNS History tab (originally "DNS Peep") | Idea and design inspiration; no code copied | MIT |
+| [libpcap](https://github.com/the-tcpdump-group/libpcap) | Packet capture for Process Bandwidth | Statically linked into `netactview-bandwidth` | BSD-3-Clause |
+| [libbpf](https://github.com/libbpf/libbpf) | eBPF process attribution in DNS History | Statically linked into `netactview-dns-history` | LGPL-2.1 OR BSD-2-Clause |
+| [Qt 6](https://www.qt.io/) | User interface, Wayland and X11 support | Dynamically linked and bundled in the AppImage | LGPL-3.0 |
+| [GLib](https://gitlab.gnome.org/GNOME/glib) and [libgtop](https://gitlab.gnome.org/GNOME/libgtop) | Legacy connection and process backend | Dynamically linked | LGPL-2.1-or-later / GPL-2.0-or-later |
+| [sharun](https://github.com/VHSgunzo/sharun) and [uruntime](https://github.com/VHSgunzo/uruntime) | AppImage packaging | Bundled launcher and runtime | MIT |
+
+Bundled source copies keep their upstream license files.
+`third_party/nethogs/README.NetactView` records the exact NetHogs version and
+the local changes made to it.
+
 ## Build and test
 
 Install a C/C++ compiler, CMake, make, pkg-config, gettext, Qt 6 Widgets,
