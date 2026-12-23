@@ -162,6 +162,10 @@ has been smoke-tested on Ubuntu 22.04 and 24.04, not every distribution or
 architecture.
 The AppImage uses the host's Wayland client libraries so they stay ABI-compatible
 with the host's Mesa/EGL drivers.
+The AppImage bundles the OpenSSL libraries used by Qt for WHOIS lookups
+and uses the host's certificate trust store. Run
+`./NetactView-<version>-x86_64.AppImage --appimage-extract-and-run --check-tls`
+to check that TLS initializes without making a network request.
 
 ## Privileged helpers and optional process details
 

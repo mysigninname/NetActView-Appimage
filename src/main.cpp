@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QMessageBox>
+#include <QSslSocket>
 #include <QTranslator>
 #include <clocale>
 #include <cstdio>
@@ -27,6 +28,15 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         std::printf("Net Activity Viewer %s\n", NETACTVIEW_VERSION);
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--check-tls") == 0) {
+        QCoreApplication app(argc, argv);
+        if (!QSslSocket::supportsSsl()) {
+            std::fputs("Qt could not initialize its TLS backend.\n", stderr);
+            return 1;
+        }
+        std::printf("TLS available (%s)\n", qPrintable(QSslSocket::sslLibraryVersionString()));
         return 0;
     }
     std::setlocale(LC_ALL, "");

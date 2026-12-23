@@ -40,12 +40,17 @@ trap cleanup EXIT
                    licenses/sharun/LICENSE licenses/uruntime/LICENSE; do
         [[ -s "squashfs-root/$license" ]]
     done
-    ls squashfs-root/licenses/debian/*/copyright | grep -q 'libqt6core'
-    ls squashfs-root/licenses/debian/*/copyright | grep -q 'libbpf'
+    find squashfs-root/licenses/debian -path '*/libqt6core*/copyright' -print | grep 'libqt6core' >/dev/null
+    find squashfs-root/licenses/debian -path '*/libbpf*/copyright' -print | grep 'libbpf' >/dev/null
+    for library in libssl.so.3 libcrypto.so.3; do
+        [[ -s "squashfs-root/shared/lib/$library" ]]
+    done
     for library in libwayland-client.so.0 libwayland-cursor.so.0 libwayland-egl.so.1; do
         [[ ! -e "squashfs-root/shared/lib/$library" ]]
     done
 )
+
+"$image" --appimage-extract-and-run --check-tls
 
 xvfb-run -a bash -c '
     set -euo pipefail

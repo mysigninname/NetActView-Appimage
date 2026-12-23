@@ -129,7 +129,8 @@ def main():
                    "wayland-graphics-integration-client", "platforminputcontexts",
                    "xcbglintegrations", "imageformats", "tls", "networkinformation",
                    "styles", "iconengines")
-    for required in ("platforms/libqwayland-generic.so", "platforms/libqxcb.so"):
+    for required in ("platforms/libqwayland-generic.so", "platforms/libqxcb.so",
+                     "tls/libqopensslbackend.so"):
         if not (plugin_root / required).is_file():
             raise RuntimeError(f"Required Qt plugin missing: {plugin_root / required}")
     binaries = [args.binary.resolve()]
@@ -140,14 +141,21 @@ def main():
             shutil.copytree(source, destination, symlinks=False)
             binaries.extend(path for path in source.rglob("*.so") if path.is_file())
 
-    libraries = {}
+    # Qt loads OpenSSL at runtime, so lddtree alone does not find both libraries.
+    openssl = {}
+    for name in ("libssl.so.3", "libcrypto.so.3"):
+        source = plugin_root.parents[1] / name
+        if not source.is_file():
+            raise RuntimeError(f"OpenSSL library required by Qt TLS is missing: {source}")
+        openssl[name] = source.resolve(strict=True)
+    libraries = openssl.copy()
     lddtree = Path("/usr/bin/lddtree")
     if not lddtree.is_file():
         raise RuntimeError("lddtree not found")
     with lddtree.open("rb") as scanner:
         shebang = scanner.readline()
     scanner_command = ["/usr/bin/python3", str(lddtree)] if b"python" in shebang else [str(lddtree)]
-    for binary in binaries:
+    for binary in [*binaries, *openssl.values()]:
         output = subprocess.check_output([*scanner_command, "-l", str(binary)], text=True)
         for line in output.splitlines()[1:]:
             path = Path(line)
