@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.2.9 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.3.0 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -54,34 +54,6 @@ configure_file(data/org.netactview.bandwidth.policy.in org.netactview.bandwidth.
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.bandwidth.policy" NETACTVIEW_BANDWIDTH_POLICY_XML)
 configure_file(helper/bandwidth_policy.h.in bandwidth_policy.h @ONLY)
 
-# Minimal pinned libpcap for the statically linked bandwidth helper. Set
-# NETACTVIEW_LIBPCAP_URL to a local copy of the same archive for offline builds.
-include(ExternalProject)
-set(NETACTVIEW_LIBPCAP_URL
-    "https://github.com/the-tcpdump-group/libpcap/archive/refs/tags/libpcap-1.10.7.tar.gz"
-    CACHE STRING "libpcap 1.10.7 source archive")
-set(LIBPCAP_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/libpcap")
-set(LIBPCAP_STATIC_LIBRARY "${LIBPCAP_PREFIX}/lib/libpcap.a")
-file(MAKE_DIRECTORY "${LIBPCAP_PREFIX}/include")
-ExternalProject_Add(libpcap_external
-    URL "${NETACTVIEW_LIBPCAP_URL}"
-    URL_HASH SHA256=4ad339e52286366ab614290202117aab5c42aca9a35ffa0d74edff3c37058f52
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    INSTALL_DIR "${LIBPCAP_PREFIX}"
-    CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR> -DCMAKE_INSTALL_LIBDIR=lib
-               -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
-               -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-               -DDISABLE_DBUS=ON -DDISABLE_RDMA=ON -DDISABLE_BLUETOOTH=ON
-               -DDISABLE_LINUX_USBMON=ON -DDISABLE_NETMAP=ON -DDISABLE_DAG=ON
-               -DDISABLE_SEPTEL=ON -DDISABLE_SNF=ON -DDISABLE_TC=ON -DBUILD_WITH_LIBNL=OFF
-               -DENABLE_REMOTE=OFF
-    BUILD_BYPRODUCTS "${LIBPCAP_STATIC_LIBRARY}")
-# The AppImage packer ships this licence with the statically linked helper.
-ExternalProject_Add_Step(libpcap_external license
-    COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/LICENSE "${LIBPCAP_PREFIX}/LICENSE"
-    DEPENDEES install
-    BYPRODUCTS "${LIBPCAP_PREFIX}/LICENSE")
-
 add_library(netactview_backend STATIC
     legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
 target_include_directories(netactview_backend PUBLIC legacy/src)
@@ -111,24 +83,25 @@ target_compile_definitions(netactview-helper PRIVATE
 target_compile_options(netactview-helper PRIVATE -fstack-protector-strong)
 target_link_options(netactview-helper PRIVATE -static-pie -Wl,-z,noexecstack)
 
-# NetHogs 0.9.0 library sources; see third_party/nethogs/README.NetactView.
-add_library(netactview_nethogs STATIC
-    third_party/nethogs/libnethogs.cpp third_party/nethogs/packet.cpp
-    third_party/nethogs/connection.cpp third_party/nethogs/process.cpp
-    third_party/nethogs/decpcap.c third_party/nethogs/inode2prog.cpp
-    third_party/nethogs/conninode.cpp third_party/nethogs/devices.cpp)
-add_dependencies(netactview_nethogs libpcap_external)
-target_compile_features(netactview_nethogs PRIVATE cxx_std_14)
-target_compile_definitions(netactview_nethogs PRIVATE VERSION="0.9.0")
-target_compile_options(netactview_nethogs PRIVATE -w -fstack-protector-strong)
-target_include_directories(netactview_nethogs PUBLIC third_party/nethogs "${LIBPCAP_PREFIX}/include")
-set_target_properties(netactview_nethogs PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-find_package(Threads REQUIRED)
-add_executable(netactview-bandwidth helper/bandwidth.cpp)
+# Process Bandwidth: eBPF socket counters (helper/bandwidth.bpf.c) loaded by a static helper.
+set(BANDWIDTH_BPF_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/bandwidth.bpf.o")
+set(BANDWIDTH_BPF_HEADER "${CMAKE_CURRENT_BINARY_DIR}/bandwidth_blob.h")
+add_custom_command(OUTPUT "${BANDWIDTH_BPF_OBJECT}"
+    COMMAND "${CLANG_EXECUTABLE}" -O2 -g -target bpf "-I/usr/include/${CMAKE_LIBRARY_ARCHITECTURE}" -c
+            "${CMAKE_CURRENT_SOURCE_DIR}/helper/bandwidth.bpf.c" -o "${BANDWIDTH_BPF_OBJECT}"
+    DEPENDS helper/bandwidth.bpf.c
+    VERBATIM)
+add_custom_command(OUTPUT "${BANDWIDTH_BPF_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-bpf.py"
+            "${BANDWIDTH_BPF_OBJECT}" "${BANDWIDTH_BPF_HEADER}" bandwidthBpfObject
+    DEPENDS "${BANDWIDTH_BPF_OBJECT}" tools/embed-bpf.py
+    VERBATIM)
+add_executable(netactview-bandwidth helper/bandwidth.cpp "${BANDWIDTH_BPF_HEADER}")
 target_compile_features(netactview-bandwidth PRIVATE cxx_std_17)
-target_compile_options(netactview-bandwidth PRIVATE -fstack-protector-strong)
-target_link_libraries(netactview-bandwidth PRIVATE netactview_nethogs "${LIBPCAP_STATIC_LIBRARY}" Threads::Threads)
+target_include_directories(netactview-bandwidth PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" ${LIBBPF_INCLUDE_DIRS})
+target_compile_options(netactview-bandwidth PRIVATE -fstack-protector-strong ${LIBBPF_CFLAGS_OTHER})
+target_link_directories(netactview-bandwidth PRIVATE ${LIBBPF_STATIC_LIBRARY_DIRS})
+target_link_libraries(netactview-bandwidth PRIVATE ${LIBBPF_STATIC_LIBRARIES})
 target_link_options(netactview-bandwidth PRIVATE -static-pie -Wl,-z,noexecstack)
 
 set(DNS_BANDWIDTH_HELPER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/netactview_bandwidth_helper.h")

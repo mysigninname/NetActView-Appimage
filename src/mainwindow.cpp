@@ -325,7 +325,6 @@ MainWindow::MainWindow()
       bandwidthProxy(new QSortFilterProxyModel(this)), bandwidthTable(new QTreeView(this)),
       bandwidthFilter(new QLineEdit(this)), bandwidthInterface(new QComboBox(this)),
       bandwidthStart(new QPushButton(tr("Start monitoring"), this)),
-      bandwidthUdp(new QCheckBox(tr("Include UDP"), this)),
       bandwidthGroup(new QCheckBox(tr("Group by program"), this)),
       bandwidthStatus(new QLabel(tr("Monitoring stopped."), this)),
       theme(new ThemeManager(this)),
@@ -477,9 +476,6 @@ MainWindow::MainWindow()
         bandwidthInterface->addItem(dnsInterface->itemText(i), dnsInterface->itemData(i));
     bandwidthStart->setObjectName(QStringLiteral("bandwidthStart"));
     bandwidthStart->setCheckable(true);
-    bandwidthUdp->setObjectName(QStringLiteral("bandwidthUdp"));
-    bandwidthUdp->setChecked(true);
-    bandwidthUdp->setToolTip(tr("Also attribute UDP traffic, such as QUIC and DNS, to processes."));
     bandwidthStatus->setObjectName(QStringLiteral("bandwidthStatus"));
     bandwidthStatus->setWordWrap(true);
     auto *clearBandwidth = new QPushButton(tr("Clear"), this);
@@ -493,7 +489,6 @@ MainWindow::MainWindow()
     bandwidthControlLayout->setContentsMargins(0, 0, 0, 0);
     bandwidthControlLayout->addWidget(bandwidthInterface);
     bandwidthControlLayout->addWidget(bandwidthStart);
-    bandwidthControlLayout->addWidget(bandwidthUdp);
     bandwidthControlLayout->addWidget(bandwidthGroup);
     bandwidthControlLayout->addWidget(clearBandwidth);
     bandwidthControlLayout->addWidget(exportBandwidth);
@@ -681,26 +676,26 @@ MainWindow::MainWindow()
     bandwidthHelp->setObjectName(QStringLiteral("bandwidthHelp"));
     connect(bandwidthHelp, &QAction::triggered, this, [this] {
         QMessageBox::information(this, tr("Process Bandwidth help"),
-            tr("Process Bandwidth shows which programs are sending and receiving data, using the "
-               "NetHogs 0.9.0 engine bundled with NetactView. Sent and Received are averaged over "
-               "the last few seconds. Totals and idle processes are kept, including across restarts, "
-               "until you press Clear.\n\n"
+            tr("Process Bandwidth shows which programs are sending and receiving data. The kernel "
+               "counts the bytes of every TCP, UDP and other socket packet (including IP headers and "
+               "retransmissions) with eBPF, and records which process uses each socket when it "
+               "connects, sends or receives, so even programs that exit within a second are named. "
+               "Sent and Received are the rates over the last second. Totals and idle processes are "
+               "kept, including across restarts, until you press Clear.\n\n"
                "Select one interface or all active non-loopback interfaces, then press Start "
-               "monitoring. Starting requires one administrator authorization. The helper keeps "
-               "only the capabilities needed to capture packets and map sockets to processes, "
-               "and runs as your user. It stops when you press Stop or close NetactView.\n\n"
-               "TCP is always measured. Include UDP also attributes UDP traffic such as QUIC; "
-               "change it before starting. Traffic that cannot be matched to a socket is shown "
-               "as unknown TCP or unknown UDP. Sockets that cannot be linked to a running process, "
-               "usually from short-lived programs, are combined as Unattributed sockets. Process "
-               "names come from each program's command line, so they may be paths or names chosen "
-               "by the program.\n\n"
+               "monitoring. Starting requires one administrator authorization and Linux 5.15 or "
+               "later. The helper runs as your user and keeps only the capability needed to read "
+               "the kernel counters. Packet contents are never read. It stops when you press Stop "
+               "or close NetactView.\n\n"
+               "Traffic of sockets no process has used, such as kernel WireGuard tunnels, is shown "
+               "as Kernel (no process). Traffic of processes in containers with their own network "
+               "is shown on the interface \"container\". Process names come from each program's "
+               "command line, so they may be paths or names chosen by the program.\n\n"
                "Expand a row to see the remote addresses it exchanged data with; connections to "
                "the same address on different ports are combined. Group by program combines "
                "processes with the same program name and user. The Traffic bar compares each "
                "row's total with the busiest row (received solid, sent light) and shows its share "
-               "of all traffic. Remote address rates are measured each second; process rates are "
-               "averaged over a few seconds.\n\n"
+               "of all traffic.\n\n"
                "Use Edit > Install or update privileged helpers to install the bandwidth helper "
                "together with the other helpers. Data is held in memory and is only saved if you "
                "explicitly export it."));
@@ -1482,8 +1477,9 @@ void MainWindow::startBandwidth()
         return;
     }
     if (QMessageBox::question(this, tr("Start Process Bandwidth"),
-            tr("Process Bandwidth will capture packet headers on %1 and inspect which processes own "
-               "network sockets, including processes of other users. Results stay in memory.\n\nContinue?")
+            tr("Process Bandwidth will count network traffic on %1 per process, including processes "
+               "of other users, using kernel eBPF counters. Packet contents are not read. Results stay "
+               "in memory.\n\nContinue?")
                 .arg(bandwidthInterface->currentText())) != QMessageBox::Yes) {
         const QSignalBlocker blocker(bandwidthStart);
         bandwidthStart->setChecked(false);
@@ -1510,8 +1506,6 @@ void MainWindow::startBandwidth()
         arguments << QStringLiteral("--monitor-all");
     else
         arguments << QStringLiteral("--monitor") << interfaceName;
-    if (bandwidthUdp->isChecked())
-        arguments << QStringLiteral("--udp");
     bandwidthStatus->setText(tr("Waiting for administrator authorization..."));
     bandwidthMonitor->start(QStringLiteral("/usr/bin/pkexec"), arguments);
 }
@@ -1539,7 +1533,6 @@ void MainWindow::updateBandwidthControls()
 {
     const bool running = bandwidthStart->isChecked() || bandwidthMonitor->state() != QProcess::NotRunning;
     bandwidthInterface->setEnabled(!running);
-    bandwidthUdp->setEnabled(!running);
     bandwidthStart->setEnabled(running || bandwidthAvailable);
     bandwidthStart->setText(running ? tr("Stop monitoring") : tr("Start monitoring"));
 }
@@ -1577,6 +1570,11 @@ void MainWindow::readBandwidth()
         if (!event) {
             bandwidthFailed(error);
             return;
+        }
+        if (event->kind == bandwidth::Event::Warning) {
+            bandwidthStatus->setText(tr("Monitoring %1. Warning: %2")
+                                         .arg(bandwidthInterface->currentText(), event->name));
+            continue;
         }
         if (event->kind == bandwidth::Event::Ready) {
             bandwidthReady = true;
@@ -1688,11 +1686,10 @@ void MainWindow::syncBandwidthModel()
             bandwidthItems.insert(group.key, first);
         }
         const QList<QStandardItem *> cells = rowCells(first);
-        const bool unattributed = group.name == QLatin1String(bandwidth::Tracker::unattributedName);
-        const QString name = unattributed ? tr("Unattributed sockets") : group.name;
+        const QString name = group.kernel ? tr("Kernel (no process)") : group.name;
         setBandwidthCell(cells[BandwidthProcess], name, name.toCaseFolded());
-        first->setToolTip(unattributed
-            ? tr("Sockets that could not be linked to a process, usually from short-lived programs.")
+        first->setToolTip(group.kernel
+            ? tr("Traffic of sockets no process has used, such as kernel network tunnels.")
             : group.paths.join(QLatin1Char('\n')));
         QString pids;
         if (group.pids.size() == 1)
@@ -1703,14 +1700,14 @@ void MainWindow::syncBandwidthModel()
         QStringList pidList;
         for (qint64 pid : group.pids) pidList << QString::number(pid);
         cells[BandwidthPid]->setToolTip(group.pids.size() > 1 ? pidList.join(QStringLiteral(", ")) : QString());
-        const QString user = group.unknown ? QString() : userName(group.uid);
+        const QString user = group.kernel ? QString() : userName(group.uid);
         setBandwidthCell(cells[BandwidthUser], user, user);
         const QString devices = group.devices.join(QStringLiteral(", "));
         setBandwidthCell(cells[BandwidthInterface], devices, devices);
         setTrafficCells(cells, group.traffic, allTraffic);
         const QString state = !running ? tr("Stopped") : group.active ? tr("Active") : tr("Idle");
         setBandwidthCell(cells[BandwidthState], state, state);
-        const QString program = unattributed ? QString()
+        const QString program = group.kernel ? QString()
             : group.paths.size() == 1 ? group.paths.first() : tr("%n programs", nullptr, group.paths.size());
         setBandwidthCell(cells[BandwidthProgram], program, program);
         cells[BandwidthProgram]->setToolTip(group.paths.size() > 1 ? group.paths.join(QLatin1Char('\n')) : QString());

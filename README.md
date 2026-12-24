@@ -31,8 +31,8 @@ and does not require privileged helpers. Registration does not identify the
 specific service using an address or indicate whether its traffic is safe.
 
 Process Bandwidth is a NetHogs-style view of which programs are sending and
-receiving data. It uses the bundled NetHogs 0.9.0 engine, is opt-in, and shows
-per-process sent and received rates and session totals; see
+receiving data. It counts traffic per socket in the kernel with eBPF, is opt-in,
+and shows per-process sent and received rates and session totals; see
 [Optional Process Bandwidth monitoring](#optional-process-bandwidth-monitoring).
 
 The color scheme follows the desktop appearance portal when available, with
@@ -53,36 +53,29 @@ their authors and contributors.
 | Project | Used for | How it is used | License |
 | --- | --- | --- | --- |
 | [Net Activity Viewer](https://netactview.sourceforge.net/) by Mihai Varzaru | The original application | Connections backend, filters and translations reused from `legacy/` | GPL-2.0-or-later |
-| [NetHogs](https://github.com/raboof/nethogs) | Process Bandwidth tab | NetHogs 0.9.0 library sources bundled in `third_party/nethogs` | GPL-2.0 (upstream `COPYING`; most files also allow later versions) |
+| [NetHogs](https://github.com/raboof/nethogs) | Process Bandwidth tab | Idea and output design inspiration; versions up to 0.2.9 bundled its library, 0.3.0 replaced it with an eBPF engine and no code remains | GPL-2.0 |
 | [dnspeep](https://github.com/jvns/dnspeep) by Julia Evans | DNS History tab (originally "DNS Peep") | Idea and design inspiration; no code copied | MIT |
-| [libpcap](https://github.com/the-tcpdump-group/libpcap) | Packet capture for Process Bandwidth | Statically linked into `netactview-bandwidth` | BSD-3-Clause |
-| [libbpf](https://github.com/libbpf/libbpf) | eBPF process attribution in DNS History | Statically linked into `netactview-dns-history` | LGPL-2.1 OR BSD-2-Clause |
+| [libbpf](https://github.com/libbpf/libbpf) | eBPF traffic counting in Process Bandwidth and process attribution in DNS History | Statically linked into `netactview-bandwidth` and `netactview-dns-history` | LGPL-2.1 OR BSD-2-Clause |
 | [Qt 6](https://www.qt.io/) | User interface, Wayland and X11 support | Dynamically linked and bundled in the AppImage | LGPL-3.0 |
 | [GLib](https://gitlab.gnome.org/GNOME/glib) and [libgtop](https://gitlab.gnome.org/GNOME/libgtop) | Legacy connection and process backend | Dynamically linked | LGPL-2.1-or-later / GPL-2.0-or-later |
 | [sharun](https://github.com/VHSgunzo/sharun) and [uruntime](https://github.com/VHSgunzo/uruntime) | AppImage packaging | Bundled launcher and runtime | MIT |
 
-Bundled source copies keep their upstream license files.
-`third_party/nethogs/README.NetactView` records the exact NetHogs version and
-the local changes made to it; the changes are also kept as patch files in
-`third_party/nethogs/patches/`. The AppImage ships these licences, the
-sharun/uruntime licences and the Debian copyright files of every bundled or
+The AppImage ships the sharun/uruntime licences and the Debian copyright files of every bundled or
 statically linked system library in its `licenses/` directory (see
 `licenses/README` inside the image).
 
 ### Keeping third-party code up to date
 
-`third_party/upstream.json` pins each component's version and SHA-256 hash and
-lists the files that mention the version. The weekly
+`third_party/upstream.json` pins the version and SHA-256 hash of the bundled
+sharun and uruntime executables and lists the files that mention the version. The weekly
 `.github/workflows/upstream-updates.yml` workflow (also runnable manually):
 
-- checks for newer releases of NetHogs, libpcap (1.10 series), sharun and uruntime;
-- for each update, downloads and verifies the new source, re-applies the local
-  NetHogs patches, updates version references and hashes, builds and runs the
-  tests, then opens a pull request named `Update <name> to <version>` for
-  review (a draft if the build or tests fail, or an issue if the local patches
-  no longer apply). Update pull requests may only change `third_party/`,
-  `CMakeLists.txt`, `README.md` and `src/mainwindow.cpp`;
-- opens an issue when an idea-only project such as dnspeep changes. After
+- checks for newer releases of sharun and uruntime;
+- for each update, downloads the new executable, updates version references
+  and hashes, builds and runs the tests, then opens a pull request named
+  `Update <name> to <version>` for review (a draft if the build or tests fail).
+  Update pull requests may only change `third_party/` and `README.md`;
+- opens an issue when an idea-only project such as NetHogs or dnspeep changes. After
   reviewing it, update its `reviewed` commit in `upstream.json` by hand.
 
 Nothing is merged automatically. Pull requests opened with the default
@@ -92,7 +85,7 @@ AppImage workflow runs on them. The same steps can be run locally:
 
 ```sh
 python3 tools/update-third-party.py check
-python3 tools/update-third-party.py apply nethogs 0.9.1 --body pr-body.md
+python3 tools/update-third-party.py apply sharun 0.8.2 --body pr-body.md
 ```
 
 ## Build and test
@@ -105,15 +98,12 @@ development packages, and the Qt 6 Wayland runtime plugin. On Ubuntu 24.04:
 sudo apt install build-essential cmake pkg-config gettext qt6-base-dev qt6-wayland libglib2.0-dev libgtop2-dev libgl1-mesa-dev
 ```
 
-The DNS History helper and its optional eBPF attribution support also require
-`clang`, `python3`, `libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile the
-embedded eBPF program and static helpers. The Process Bandwidth helper needs
-`flex` and `bison`: CMake downloads libpcap 1.10.7 from GitHub, verifies its
-SHA-256 hash and builds a minimal static copy. For offline builds, pass a local
-copy of the same archive with `-DNETACTVIEW_LIBPCAP_URL=/path/to/libpcap-1.10.7.tar.gz`.
+The DNS History and Process Bandwidth helpers also require `clang`, `python3`,
+`libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile the embedded eBPF
+programs and static helpers.
 
 ```sh
-sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev flex bison
+sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
@@ -183,34 +173,43 @@ standalone DNS capture and attribution helpers and the old attribution policy.
 ## Optional Process Bandwidth monitoring
 
 The **Process Bandwidth** tab lists programs using the network, with PID, user,
-interface, current sent and received rates (averaged over a few seconds), totals
-and a **Traffic** bar. The bar compares each row's total traffic with the busiest
-row, split into received (solid) and sent (light), and is labelled with the row's
-share of all traffic. Choose one interface or **All active interfaces**
-(non-loopback interfaces that are up). TCP is always measured. **Include UDP**
-also attributes UDP traffic such as QUIC and DNS; change it before starting.
+interface, current sent and received rates (measured over the last second),
+totals and a **Traffic** bar. The bar compares each row's total traffic with the
+busiest row, split into received (solid) and sent (light), and is labelled with
+the row's share of all traffic. Choose one interface or **All active interfaces**
+(non-loopback interfaces that are up).
+
+The kernel counts every packet of every socket (TCP, UDP and other protocols,
+IPv4 and IPv6) with eBPF programs attached to the root cgroup, keyed by socket,
+interface and remote address. Byte counts are IP-level, so they include
+protocol headers and retransmissions. eBPF hooks on connect, accept, listen,
+send and receive record which process uses each socket at that moment, so even
+programs that exit within a fraction of a second, such as DNS tools, are named.
+No packet is copied to user space and nothing is captured.
 
 Expand a row to see the remote IP addresses it exchanged data with. Connections
 to the same address on different ports are combined. **Group by program**
 combines processes with the same program name and user into one row; processes
-of different users stay separate. Traffic that cannot be matched to a socket
-appears as `unknown TCP` or `unknown UDP`. Sockets that NetHogs finds but cannot
-link to a running process, usually from short-lived programs such as DNS tools,
-are combined into **Unattributed sockets**. Loopback traffic is reported as sent
-because both endpoints are local. Idle processes and totals are kept, including
-across restarts, until you press **Clear**. Right-click to copy rows or a column,
-and use **Export** to save CSV or text (remote addresses are exported as extra rows).
+of different users stay separate. Traffic of sockets no process has used, such
+as kernel WireGuard tunnels, is shown as **Kernel (no process)**. Loopback
+traffic is counted at both ends: as sent by the sending process and received by
+the receiving one. Traffic of processes in containers with their own network
+namespace is shown on the interface `container`. If the kernel's flow table
+fills up, the tab shows a warning that some traffic was not counted.
+Idle processes and totals are kept, including across restarts, until you press
+**Clear**. Right-click to copy rows or a column, and use **Export** to save CSV
+or text (remote addresses are exported as extra rows).
 
 Starting requires one administrator authorization through the separate
-`org.netactview.bandwidth` polkit action. The `netactview-bandwidth` helper
-statically links the NetHogs 0.9.0 library (`third_party/nethogs`) and a minimal
-libpcap. Before capturing, it switches to your user account and keeps only
-`CAP_NET_RAW`, `CAP_NET_ADMIN`, `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE`.
-These are needed to capture packet headers and map sockets in `/proc` to their
-processes, including other users' processes. It also clears its environment
-and sets no-new-privileges, non-dumpable and a reduced capability bounding set.
-Packet payloads are not reported. The helper stops when you press **Stop
-monitoring** or close NetactView.
+`org.netactview.bandwidth` polkit action, and Linux 5.15 or later with kernel
+BTF (`/sys/kernel/btf/vmlinux`) and the unified cgroup v2 hierarchy (the default
+on current distributions). The `netactview-bandwidth` helper statically links
+libbpf. After loading its eBPF programs, it switches to your user account and
+keeps only `CAP_BPF`, which is needed to read the kernel counters. It also
+clears its environment and sets no-new-privileges, non-dumpable and a reduced
+capability bounding set. Packet contents are never read. The helper stops, and
+the kernel removes its programs, when you press **Stop monitoring** or close
+NetactView.
 
 Process names come from each program's command line (`argv[0]`), so programs
 can choose misleading names. Hover over a process to see the full name, and use

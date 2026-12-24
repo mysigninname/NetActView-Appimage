@@ -17,7 +17,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import urllib.request
 
@@ -25,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = Path("third_party/upstream.json")
 # Update pull requests may only change these paths; workflows and tools are never touched.
 ALLOWED_PREFIXES = ("third_party/",)
-ALLOWED_FILES = {"CMakeLists.txt", "README.md", "src/mainwindow.cpp"}
+ALLOWED_FILES = {"README.md"}
 VERSION_PATTERN = r"[0-9]+(?:\.[0-9]+){1,3}"
 DOWNLOAD_LIMIT = 256 * 1024 * 1024
 
@@ -93,11 +92,6 @@ def download(url, destination):
     return digest.hexdigest()
 
 
-def archive_url(component, version):
-    tag = component["tag"].format(version=version)
-    return f"https://github.com/{component['repo']}/archive/refs/tags/{tag}.tar.gz"
-
-
 def asset_url(component, version):
     tag = component["tag"].format(version=version)
     return f"https://github.com/{component['repo']}/releases/download/{tag}/{component['asset']}"
@@ -121,69 +115,11 @@ def replace_references(root, component, old_version, new_version, old_hash, new_
         replace_in_file(root, relative, old_hash, new_hash)
 
 
-def safe_extract(archive, destination):
-    with tarfile.open(archive) as tar:
-        for member in tar.getmembers():
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
-                if member.issym() or member.islnk():
-                    continue
-                raise RuntimeError(f"Unsafe archive member: {member.name}")
-        members = [m for m in tar.getmembers() if m.isfile() or m.isdir()]
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(destination, members=members, filter="data")
-        else:
-            tar.extractall(destination, members=members)
-    tops = [p for p in Path(destination).iterdir() if p.is_dir()]
-    if len(tops) != 1:
-        raise RuntimeError("Unexpected archive layout")
-    return tops[0]
-
-
-def makefile_sources(makefile):
-    text = makefile.read_text(encoding="utf-8", errors="replace")
-    match = re.search(r"^OBJ_NAMES\s*=(.*)$", text, re.MULTILINE)
-    if not match:
-        return None
-    return {name[:-2] for name in match.group(1).split() if name.endswith(".o")}
-
-
-def update_vendored(root, component, archive, notes):
-    directory = root / component["directory"]
-    patches = sorted((directory / "patches").glob("*.patch"))
-    with tempfile.TemporaryDirectory() as temporary:
-        top = safe_extract(archive, temporary)
-        source = top / component["source_dir"]
-        keep = {"README.NetactView", "patches"}
-        for path in sorted(directory.iterdir()):
-            if path.name in keep:
-                continue
-            origin = top / path.name if path.name in component["root_files"] else source / path.name
-            if not origin.is_file():
-                raise RuntimeError(f"Upstream no longer provides {path.name}; update the vendored file list")
-            shutil.copyfile(origin, path)
-        makefile = top / component["makefile"]
-        if makefile.is_file():
-            upstream = makefile_sources(makefile)
-            vendored = {p.stem for p in directory.iterdir() if p.suffix in (".c", ".cpp")}
-            if upstream is not None and upstream - vendored:
-                notes.append("Upstream library sources not vendored yet: " +
-                             ", ".join(sorted(upstream - vendored)) +
-                             ". Add them to third_party/nethogs and CMakeLists.txt.")
-    for patch in patches:
-        result = subprocess.run(["patch", "-p1", "--forward", "--batch", "--no-backup-if-mismatch",
-                                 "-d", str(directory), "-i", str(patch)], capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f"Local patch {patch.name} no longer applies:\n{result.stdout}{result.stderr}")
-    for leftover in directory.glob("*.rej"):
-        raise RuntimeError(f"Patch rejects left behind: {leftover.name}")
-
-
 def apply_update(root, name, version, source_archive=None, body=None):
     manifest_path = root / MANIFEST
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     component = manifest[name]
-    if component["type"] == "watch":
+    if component["type"] != "asset":
         raise RuntimeError(f"{name} is watched for ideas only and cannot be applied automatically")
     if not re.fullmatch(VERSION_PATTERN, version):
         raise RuntimeError(f"Invalid version: {version}")
@@ -196,13 +132,9 @@ def apply_update(root, name, version, source_archive=None, body=None):
         if source_archive:
             shutil.copyfile(source_archive, artifact)
             new_hash = hashlib.sha256(artifact.read_bytes()).hexdigest()
-        elif component["type"] == "asset":
-            new_hash = download(asset_url(component, version), artifact)
         else:
-            new_hash = download(archive_url(component, version), artifact)
-        if component["type"] == "vendored":
-            update_vendored(root, component, artifact, notes)
-        if component["type"] == "asset" and component.get("license") and not source_archive:
+            new_hash = download(asset_url(component, version), artifact)
+        if component.get("license") and not source_archive:
             tag = component["tag"].format(version=version)
             download(f"https://raw.githubusercontent.com/{component['repo']}/{tag}/LICENSE",
                      root / component["license"])
@@ -302,7 +234,7 @@ def main():
             validate_paths(changed_paths(args.patch.read_text(encoding="utf-8", errors="replace")))
         else:
             fetch_tools(args.root, args.destination)
-    except (RuntimeError, OSError, KeyError, subprocess.CalledProcessError, tarfile.TarError) as error:
+    except (RuntimeError, OSError, KeyError, subprocess.CalledProcessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0

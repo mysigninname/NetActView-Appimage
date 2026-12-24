@@ -263,11 +263,11 @@ private slots:
         auto *filter = window.findChild<QLineEdit *>(QStringLiteral("bandwidthFilter"));
         auto *interface = window.findChild<QComboBox *>(QStringLiteral("bandwidthInterface"));
         auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
-        auto *udp = window.findChild<QCheckBox *>(QStringLiteral("bandwidthUdp"));
         auto *clear = window.findChild<QPushButton *>(QStringLiteral("bandwidthClear"));
         auto *exportButton = window.findChild<QPushButton *>(QStringLiteral("bandwidthExport"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
-        QVERIFY(tabs && table && group && filter && interface && start && udp && clear && exportButton && status);
+        QVERIFY(tabs && table && group && filter && interface && start && clear && exportButton && status);
+        QVERIFY(!window.findChild<QCheckBox *>(QStringLiteral("bandwidthUdp")));
         QVERIFY(!group->isChecked());
         QCOMPARE(tabs->tabText(2), QStringLiteral("Process Bandwidth"));
         QCOMPARE(table->model()->columnCount(), 11);
@@ -277,7 +277,6 @@ private slots:
         QCOMPARE(table->model()->headerData(7, Qt::Horizontal).toString(), QStringLiteral("Total received"));
         QCOMPARE(table->contextMenuPolicy(), Qt::CustomContextMenu);
         QCOMPARE(interface->itemData(0).toString(), QStringLiteral("*"));
-        QVERIFY(udp->isChecked());
         QVERIFY(!start->isChecked());
         const bool installed = QFileInfo(QStringLiteral(NETACTVIEW_BANDWIDTH_PATH)).exists();
         QCOMPARE(start->isEnabled(), installed);
@@ -295,9 +294,10 @@ private slots:
             auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
             if (!dialog)
                 return;
-            seen = dialog->text().contains(QStringLiteral("NetHogs")) &&
+            seen = dialog->text().contains(QStringLiteral("eBPF")) &&
                    dialog->text().contains(QStringLiteral("one administrator authorization")) &&
-                   dialog->text().contains(QStringLiteral("unknown TCP"));
+                   dialog->text().contains(QStringLiteral("Packet contents are never read")) &&
+                   dialog->text().contains(QStringLiteral("Kernel (no process)"));
             dialog->accept();
         });
         action->trigger();

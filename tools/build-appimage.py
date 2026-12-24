@@ -34,10 +34,6 @@ def collect_licenses(root, build_dir, appdir, libraries):
     index = ["Third-party licences bundled with NetactView", "",
              "NetactView: GPL-2.0-or-later (COPYING)"]
     own = {
-        "nethogs": (root / "third_party/nethogs/COPYING",
-                    "NetHogs library sources (netactview-bandwidth): GPL-2.0"),
-        "libpcap": (build_dir / "libpcap/LICENSE",
-                    "libpcap, statically linked (netactview-bandwidth): BSD-3-Clause"),
         "sharun": (root / "third_party/licenses/sharun/LICENSE", "sharun launcher: MIT"),
         "uruntime": (root / "third_party/licenses/uruntime/LICENSE", "uruntime AppImage runtime: MIT"),
     }

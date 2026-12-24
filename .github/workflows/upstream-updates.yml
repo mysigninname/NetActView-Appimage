@@ -84,7 +84,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake g++ gcc make pkg-config libglib2.0-dev libgtop2-dev libgl1-mesa-dev \
-            qt6-base-dev qt6-wayland gettext python3 clang libbpf-dev libelf-dev zlib1g-dev flex bison dbus patch
+            qt6-base-dev qt6-wayland gettext python3 clang libbpf-dev libelf-dev zlib1g-dev dbus
       - name: Apply update
         id: apply
         env:
@@ -114,7 +114,7 @@ jobs:
           NAME: ${{ matrix.update.name }}
           VERSION: ${{ matrix.update.latest }}
         run: |
-          git add -A third_party CMakeLists.txt README.md src/mainwindow.cpp
+          git add -A third_party README.md
           git diff --cached --binary > result/update.patch
           echo "$NAME" > result/name
           echo "$VERSION" > result/version

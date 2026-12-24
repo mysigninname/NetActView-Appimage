@@ -12,8 +12,8 @@ import unittest
 
 HELPER = sys.argv.pop()
 LIVE = os.environ.get("NETACTVIEW_TEST_BANDWIDTH") == "1" and os.geteuid() == 0
-# CAP_DAC_READ_SEARCH, CAP_NET_ADMIN, CAP_NET_RAW and CAP_SYS_PTRACE.
-EXPECTED_CAPABILITIES = (1 << 2) | (1 << 12) | (1 << 13) | (1 << 19)
+# CAP_BPF only: needed to read the kernel counters.
+EXPECTED_CAPABILITIES = 1 << 39
 
 
 def nobody_env():
@@ -36,7 +36,8 @@ class BandwidthHelperTest(unittest.TestCase):
         env = nobody_env()
         for arguments in (["--monitor", "any"], ["--monitor", "missing0"], ["--monitor", "a/b"],
                           ["--monitor", "interface-name-too-long"], ["--monitor"], ["--monitor-all", "x"],
-                          ["--monitor", "lo", "--udp", "--udp"], ["--capture", "lo"], []):
+                          ["--monitor", "lo", "--udp"], ["--monitor-all", "--monitor-all"],
+                          ["--capture", "lo"], []):
             result = subprocess.run([HELPER, *arguments], env=env, text=True, stdin=subprocess.PIPE,
                                     capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0, arguments)
@@ -54,7 +55,7 @@ class BandwidthHelperTest(unittest.TestCase):
 
     @unittest.skipUnless(LIVE, "live monitoring requires an explicitly enabled isolated root environment")
     def test_attributes_loopback_traffic_with_reduced_privileges(self):
-        process = subprocess.Popen([HELPER, "--monitor", "lo", "--udp"], env=nobody_env(),
+        process = subprocess.Popen([HELPER, "--monitor", "lo"], env=nobody_env(),
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         buffer = b""
 
@@ -111,9 +112,10 @@ class BandwidthHelperTest(unittest.TestCase):
                 record = read_record(deadline - time.monotonic())
                 if record is None:
                     break
-                self.assertIn(record["event"], ("set", "remove"))
-                # NetHogs counts loopback traffic as sent because both endpoints are local.
-                if record["event"] == "set" and record["pid"] == os.getpid() and record["sent"] > 0:
+                self.assertIn(record["event"], ("set", "remove", "remote"))
+                # Loopback traffic is counted at both ends: the client's sent and the peer's received.
+                if (record["event"] == "set" and record["pid"] == os.getpid() and record["sent"] > 0
+                        and record["received"] > 0):
                     found = record
                     break
             self.assertIsNotNone(found, "traffic from the root-owned test process was not attributed")
@@ -133,6 +135,25 @@ class BandwidthHelperTest(unittest.TestCase):
             self.assertIsNotNone(remote, "no per-address traffic was reported")
             self.assertEqual(remote["address"], "127.0.0.1")
             self.assertGreater(remote["sent"], 0)
+
+            # A program that exits within a fraction of a second is still named.
+            child = subprocess.run([sys.executable, "-c",
+                                    "import os, socket\n"
+                                    "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                                    "s.sendto(b'z' * 3000, ('127.0.0.1', 9))\n"
+                                    "print(os.getpid())"], capture_output=True, text=True, timeout=5)
+            child_pid = int(child.stdout)
+            short = None
+            deadline = time.monotonic() + 10
+            while short is None and time.monotonic() < deadline:
+                record = read_record(deadline - time.monotonic())
+                if record is None:
+                    break
+                if record["event"] == "set" and record["pid"] == child_pid:
+                    short = record
+            self.assertIsNotNone(short, "traffic of a short-lived process was not attributed")
+            self.assertIn("python", short["name"])
+            self.assertGreaterEqual(short["sent"], 3000)
         finally:
             stop.set()
             if worker.is_alive():

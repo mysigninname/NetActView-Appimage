@@ -151,7 +151,6 @@ private:
     QLineEdit *bandwidthFilter;
     QComboBox *bandwidthInterface;
     QPushButton *bandwidthStart;
-    QCheckBox *bandwidthUdp;
     QCheckBox *bandwidthGroup;
     QTimer bandwidthSyncTimer;
     quint64 bandwidthMaximum = 0;

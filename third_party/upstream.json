@@ -1,40 +1,4 @@
 {
-  "nethogs": {
-    "type": "vendored",
-    "repo": "raboof/nethogs",
-    "track": "release",
-    "tag": "v{version}",
-    "version": "0.9.0",
-    "sha256": "5961bef2155c05695d2fe7e79aa11194981b5afd1cad9bf1f259c7f30d5487c3",
-    "directory": "third_party/nethogs",
-    "source_dir": "src",
-    "root_files": ["COPYING"],
-    "makefile": "src/MakeLib.mk",
-    "references": [
-      {"file": "CMakeLists.txt", "text": "NetHogs {version}"},
-      {"file": "CMakeLists.txt", "text": "VERSION=\"{version}\""},
-      {"file": "README.md", "text": "NetHogs {version}"},
-      {"file": "src/mainwindow.cpp", "text": "NetHogs {version}"},
-      {"file": "third_party/nethogs/README.NetactView", "text": "v{version}"}
-    ],
-    "hash_files": ["third_party/nethogs/README.NetactView"]
-  },
-  "libpcap": {
-    "type": "archive",
-    "repo": "the-tcpdump-group/libpcap",
-    "track": "tags",
-    "series": "1.10",
-    "tag": "libpcap-{version}",
-    "version": "1.10.7",
-    "sha256": "4ad339e52286366ab614290202117aab5c42aca9a35ffa0d74edff3c37058f52",
-    "references": [
-      {"file": "CMakeLists.txt", "text": "libpcap-{version}"},
-      {"file": "CMakeLists.txt", "text": "libpcap {version}"},
-      {"file": "README.md", "text": "libpcap-{version}"},
-      {"file": "README.md", "text": "libpcap {version}"}
-    ],
-    "hash_files": ["CMakeLists.txt"]
-  },
   "sharun": {
     "type": "asset",
     "repo": "VHSgunzo/sharun",
@@ -45,7 +9,10 @@
     "sha256": "18d970f56eca2c527ffd3993b161b6bc340055129db14b394a77cb67d8bbfff9",
     "license": "third_party/licenses/sharun/LICENSE",
     "references": [
-      {"file": "README.md", "text": "sharun v{version}"}
+      {
+        "file": "README.md",
+        "text": "sharun v{version}"
+      }
     ],
     "hash_files": []
   },
@@ -59,7 +26,10 @@
     "sha256": "95fcae18298788ee08e8fc29c4e33ac85dcd2b01fb631dda33d60b8ab8e5b4a5",
     "license": "third_party/licenses/uruntime/LICENSE",
     "references": [
-      {"file": "README.md", "text": "uruntime v{version}"}
+      {
+        "file": "README.md",
+        "text": "uruntime v{version}"
+      }
     ],
     "hash_files": []
   },
@@ -69,5 +39,12 @@
     "branch": "main",
     "reviewed": "11856ac6054bbe55e5fb8951d5b3fffbe7a8d7c2",
     "note": "DNS History is inspired by dnspeep; no code is copied. Review upstream changes for ideas, then update 'reviewed'."
+  },
+  "nethogs": {
+    "type": "watch",
+    "repo": "raboof/nethogs",
+    "branch": "main",
+    "reviewed": "7f56690456c8f092fc57419138415aaeb883c8d9",
+    "note": "Process Bandwidth replaced the NetHogs engine with its own eBPF counters in 0.3.0; no NetHogs code remains. Review upstream changes for ideas, then update 'reviewed'."
   }
 }

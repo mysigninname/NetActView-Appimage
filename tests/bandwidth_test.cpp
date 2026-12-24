@@ -64,7 +64,7 @@ int main()
           tracker.rows().value(key).sentRate == 0, "idle row after removal");
     tracker.apply(parse(set(2, "/usr/bin/falkon", 10, 5, 6).constData()));
     check(tracker.rows().value(key).sent == 155 && tracker.rows().value(key).received == 266,
-          "keep totals when NetHogs recreates a record");
+          "keep totals when the helper recreates a record");
     check(tracker.apply(parse(set(2, "/usr/bin/other", 11, 1, 1).constData())).isEmpty(),
           "ignore identifier reuse for a different process");
     tracker.apply(parse(set(3, "/usr/bin/falkon", 10, 10, 10).constData()));
@@ -114,37 +114,35 @@ int main()
     remotes.apply(parse(set(2, "/usr/bin/firefox", 50, 5, 5).constData()));
     remotes.apply(remoteEvent(2, "192.0.2.1", 5, 5));
     check(remotes.rows().value(firefox).remotes.value("192.0.2.1").sent == 65,
-          "keep remote totals when NetHogs recreates a record");
+          "keep remote totals when the helper recreates a record");
     remotes.clear();
     remotes.apply(remoteEvent(2, "192.0.2.1", 8, 9));
     check(remotes.rows().value(firefox).remotes.value("192.0.2.1").sent == 3 &&
           !remotes.rows().value(firefox).remotes.contains("192.0.2.2"),
           "count remote traffic after clear only");
 
-    // Sockets NetHogs cannot link to a process share one row, broken down by remote address.
-    bandwidth::Tracker sockets;
-    const QString first = sockets.apply(parse(set(1, "192.168.8.145:45158-192.168.8.1:53", 0, 200, 300).constData()));
-    const QString second = sockets.apply(parse(set(2, "192.168.8.145:51877-192.168.8.1:53", 0, 20, 30).constData()));
-    const QString unknownTcp = sockets.apply(parse(set(3, "unknown TCP", 0, 1, 1).constData()));
-    check(first == second && first != unknownTcp && sockets.rows().size() == 2, "merge unattributed sockets");
-    sockets.apply(remoteEvent(1, "192.168.8.1", 200, 300));
-    sockets.apply(remoteEvent(2, "192.168.8.1", 20, 30));
-    const bandwidth::Row merged = sockets.rows().value(first);
-    check(merged.name == QLatin1String(bandwidth::Tracker::unattributedName) && merged.sent == 220 &&
-          merged.received == 330 && merged.remotes.size() == 1 &&
-          merged.remotes.value("192.168.8.1").received == 330, "ignore ports when combining sockets");
-    sockets.apply(parse("{\"event\":\"remove\",\"id\":1}"));
-    check(sockets.rows().value(first).active && sockets.rows().value(first).sent == 220,
-          "row stays active while another socket is live");
-    sockets.endSession();
-    check(!sockets.rows().value(first).active && sockets.rows().value(first).sentRate == 0, "end session");
+    // Kernel traffic (PID 0) gets one row per helper record and keeps its remote addresses.
+    bandwidth::Tracker kernel;
+    const QString kernelKey = kernel.apply(parse(set(1, "kernel", 0, 200, 300).constData()));
+    kernel.apply(remoteEvent(1, "192.168.8.1", 200, 300));
+    check(kernel.rows().value(kernelKey).name == QLatin1String(bandwidth::Tracker::kernelName) &&
+          kernel.rows().value(kernelKey).remotes.value("192.168.8.1").received == 300, "kernel traffic row");
 
-    // Grouping by program keeps users apart and never merges unknown traffic with programs.
+    // Helper warnings are reported without a record identifier.
+    const auto warning = parse("{\"event\":\"warning\",\"message\":\"Some traffic was not counted.\"}");
+    check(warning.kind == bandwidth::Event::Warning && warning.name == QLatin1String("Some traffic was not counted."),
+          "parse warning");
+    check(rejects("{\"event\":\"warning\",\"message\":1}"), "reject non-text warnings");
+    check(rejects(QByteArray("{\"event\":\"warning\",\"message\":\"") + QByteArray(300, 'a') + "\"}"),
+          "reject oversized warnings");
+    check(rejects("{\"event\":\"warning\",\"message\":\"x\",\"id\":1}"), "reject warning extras");
+
+    // Grouping by program keeps users apart and never merges kernel traffic with programs.
     bandwidth::Tracker programs;
     programs.apply(parse(set(1, "/tmp/.mount_a/usr/bin/falkon", 10, 1, 2).constData()));
     programs.apply(parse(set(2, "/tmp/.mount_b/usr/bin/falkon", 11, 3, 4).constData()));
     programs.apply(parse(set(3, "/usr/bin/falkon", 12, 5, 6).replace("\"uid\":1000", "\"uid\":0").constData()));
-    programs.apply(parse(set(4, "unknown TCP", 0, 7, 8).constData()));
+    programs.apply(parse(set(4, "kernel", 0, 7, 8).constData()));
     programs.apply(remoteEvent(1, "192.0.2.1", 1, 2));
     programs.apply(remoteEvent(2, "192.0.2.1", 3, 4));
     check(bandwidth::groupRows(programs.rows(), false).size() == 4, "one row per process when not grouped");
@@ -170,8 +168,7 @@ int main()
 
     check(bandwidth::programName(QStringLiteral("/tmp/.mount_x/usr/bin/falkon")) == QLatin1String("falkon"),
           "show program basename");
-    check(bandwidth::programName(QStringLiteral("unknown TCP")) == QLatin1String("unknown TCP"),
-          "keep unknown labels");
+    check(bandwidth::programName(QStringLiteral("kernel")) == QLatin1String("kernel"), "keep plain names");
     check(bandwidth_json::string("enx001122334455", 15) == "\"enx001122334455\"",
           "encode full-length interface names");
     check(bandwidth_json::string("abcdef", 3) == "\"abc\"", "truncate to the byte limit");

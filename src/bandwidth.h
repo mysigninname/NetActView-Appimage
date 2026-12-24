@@ -11,9 +11,9 @@
 
 namespace bandwidth {
 struct Event {
-    enum Kind { Ready, Set, Remove, Remote } kind = Ready;
+    enum Kind { Ready, Set, Remove, Remote, Warning } kind = Ready;
     int id = 0;
-    QString name;    // Set: process name; Remote: remote address or "other"
+    QString name;    // Set: process name; Remote: remote address or "other"; Warning: message
     qint64 pid = 0;
     quint32 uid = 0;
     QString device;
@@ -48,14 +48,14 @@ struct Row {
     QHash<QString, Traffic> remotes;
 };
 
-// Aggregates libnethogs records into session rows keyed by program, PID and user.
-// Totals survive NetHogs expiring and recreating records and helper restarts. Several
-// live records may feed one row, e.g. sockets NetHogs cannot attribute to a process.
+// Aggregates helper records into session rows keyed by program, PID and user.
+// Totals survive the helper expiring and recreating records and helper restarts.
+// Traffic of sockets no process used is reported with PID 0 as kernelName.
 class Tracker {
 public:
     static constexpr int maximumRows = 4096;
     static constexpr int maximumRemotesPerRow = 512;
-    static constexpr const char *unattributedName = "unattributed sockets";
+    static constexpr const char *kernelName = "kernel";
     // Returns the key of the changed row, or an empty string when nothing changed.
     QString apply(const Event &event);
     const QHash<QString, Row> &rows() const { return rowsByKey; }
@@ -93,7 +93,7 @@ struct Group {
     QStringList paths;       // Distinct full program names
     QVector<qint64> pids;
     quint32 uid = 0;
-    bool unknown = false;    // NetHogs "unknown TCP/UDP/IP" traffic
+    bool kernel = false;     // Traffic of sockets no process used (PID 0)
     QStringList devices;
     Traffic traffic;
     bool active = false;

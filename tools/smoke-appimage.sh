@@ -36,7 +36,7 @@ trap cleanup EXIT
     [[ $(grep -c '^X-AppImage-Version=' squashfs-root/netactview-qt.desktop) -eq 1 ]]
     [[ -x squashfs-root/shared/libexec/netactview-dns-history ]]
     grep -aq 'org.netactview.bandwidth' squashfs-root/shared/libexec/netactview-dns-history
-    for license in COPYING licenses/README licenses/nethogs/COPYING licenses/libpcap/LICENSE \
+    for license in COPYING licenses/README \
                    licenses/sharun/LICENSE licenses/uruntime/LICENSE; do
         [[ -s "squashfs-root/$license" ]]
     done

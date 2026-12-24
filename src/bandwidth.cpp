@@ -53,6 +53,14 @@ std::optional<Event> parseLine(const QByteArray &line, QString &error)
     if (object.size() == 1 && object.value(QLatin1String("ready")).toBool(false))
         return event;
     const QString kind = object.value(QLatin1String("event")).toString();
+    if (kind == QLatin1String("warning")) {
+        if (object.size() != 2 || !text(object, "message", 256, event.name)) {
+            error = tr("The bandwidth helper returned an invalid warning.");
+            return std::nullopt;
+        }
+        event.kind = Event::Warning;
+        return event;
+    }
     double id = 0;
     if (!integer(object, "id", 1, 2147483647.0, id)) {
         error = tr("The bandwidth helper returned an invalid record identifier.");
@@ -102,11 +110,7 @@ std::optional<Event> parseLine(const QByteArray &line, QString &error)
 
 QString Tracker::rowKey(const Event &event)
 {
-    // NetHogs names sockets it cannot link to a process "local:port-remote:port"; one row per
-    // port is noise, so they share a single row and are broken down by remote address instead.
-    const bool unattributed = event.pid == 0 && !event.name.startsWith(QLatin1String("unknown "));
-    const QString name = unattributed ? QString::fromLatin1(unattributedName) : event.name;
-    return name + QChar(0) + QString::number(event.pid) + QChar(0) + QString::number(event.uid);
+    return event.name + QChar(0) + QString::number(event.pid) + QChar(0) + QString::number(event.uid);
 }
 
 QString Tracker::apply(const Event &event)
@@ -247,10 +251,10 @@ QVector<Group> groupRows(const QHash<QString, Row> &rows, bool byProgram)
     QVector<Group> groups;
     for (const Row &row : rows) {
         const QString name = programName(row.name);
-        const bool unknown = row.pid == 0;
-        // Unknown traffic is never merged with real programs; users are kept separate.
+        const bool kernel = row.pid == 0;
+        // Kernel traffic is never merged with real programs; users are kept separate.
         const QString key = byProgram
-            ? (unknown ? QStringLiteral("unknown") : QStringLiteral("program")) + QChar(0) + name +
+            ? (kernel ? QStringLiteral("kernel") : QStringLiteral("program")) + QChar(0) + name +
                   QChar(0) + QString::number(row.uid)
             : QStringLiteral("process") + QChar(0) + row.key;
         auto found = indexByKey.constFind(key);
@@ -260,12 +264,12 @@ QVector<Group> groupRows(const QHash<QString, Row> &rows, bool byProgram)
             group.key = key;
             group.name = name;
             group.uid = row.uid;
-            group.unknown = unknown;
+            group.kernel = kernel;
             groups.append(group);
         }
         Group &group = groups[*found];
         if (!group.paths.contains(row.name)) group.paths.append(row.name);
-        if (!unknown && !group.pids.contains(row.pid)) group.pids.append(row.pid);
+        if (!kernel && !group.pids.contains(row.pid)) group.pids.append(row.pid);
         if (!row.device.isEmpty() && !group.devices.contains(row.device)) group.devices.append(row.device);
         group.traffic.sent += row.sent;
         group.traffic.received += row.received;
