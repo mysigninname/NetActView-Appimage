@@ -42,8 +42,13 @@ namespace {
 struct FlowKey {
     uint64_t cookie;
     uint32_t ifindex;
-    uint32_t family;
+    uint8_t family;
+    uint8_t protocol;
+    uint16_t localPort;
+    uint16_t remotePort;
+    uint16_t reserved;
     uint8_t remote[16];
+    uint32_t reserved2;
 };
 struct FlowValue {
     uint64_t sent;
@@ -63,7 +68,7 @@ struct Config {
     uint64_t pidnsDev;
     uint64_t pidnsIno;
 };
-static_assert(sizeof(FlowKey) == 32 && sizeof(FlowValue) == 16 && sizeof(Owner) == 40 && sizeof(Config) == 24);
+static_assert(sizeof(FlowKey) == 40 && sizeof(FlowValue) == 16 && sizeof(Owner) == 40 && sizeof(Config) == 24);
 
 constexpr auto interval = std::chrono::seconds(1);
 constexpr int ownerGraceTicks = 3;       // wait for the owning process to use a socket
@@ -71,11 +76,17 @@ constexpr int idleFlowTicks = 30;        // forget unchanged kernel counters aft
 constexpr int exitedRecordTicks = 5;     // keep exited processes briefly, as NetHogs did
 constexpr int idleRecordTicks = 150;
 constexpr int livenessTicks = 5;
+// Connections are remembered this long after their last owned traffic, which covers TCP
+// TIME_WAIT (60 seconds), so packets the kernel sends for them can still be attributed.
+constexpr int connectionMemoryTicks = 180;
+constexpr size_t maximumConnections = 65536;
 constexpr size_t maximumRemotesPerRecord = 256;
 constexpr size_t maximumNameBytes = 1024;
 constexpr unsigned retainedCapability = CAP_BPF;
 // IPv6 hooks are optional so monitoring still works when IPv6 support is absent.
-const char *const optionalPrograms[] = {"stamp_tcp_v6_connect", "stamp_udpv6_sendmsg", "stamp_udpv6_recvmsg"};
+// The socket snapshot is optional too: without it, only sockets used after start are attributed.
+const char *const optionalPrograms[] = {"stamp_tcp_v6_connect", "stamp_udpv6_sendmsg", "stamp_udpv6_recvmsg",
+                                        "snapshot_sockets"};
 
 int outputFd = -1;
 
@@ -123,9 +134,26 @@ const RecordKey kernelRecord{0, 0};
 
 struct Delta {
     uint32_t ifindex;
-    uint32_t family;
+    uint8_t family, protocol;
+    uint16_t localPort, remotePort;
     std::array<uint8_t, 16> remote;
     uint64_t sent, received;
+};
+
+// Protocol, ports and remote address of a connection, independent of the socket.
+std::string connectionKey(const Delta &delta)
+{
+    std::string key(reinterpret_cast<const char *>(delta.remote.data()), delta.remote.size());
+    key += static_cast<char>(delta.family);
+    key += static_cast<char>(delta.protocol);
+    key.append(reinterpret_cast<const char *>(&delta.localPort), sizeof delta.localPort);
+    key.append(reinterpret_cast<const char *>(&delta.remotePort), sizeof delta.remotePort);
+    return key;
+}
+
+struct Connection {
+    Owner owner{};
+    int lastTick = 0;
 };
 
 struct CookieState {
@@ -147,12 +175,13 @@ public:
 
 private:
     bool load(bool withOptional, std::string &error);
+    void snapshot(bpf_program *program);
     void readFlows(std::vector<std::pair<FlowKey, FlowValue>> &entries);
     Record &record(const RecordKey &key, const Owner *owner);
-    void add(const CookieState &cookie, const Delta &delta);
+    void add(const Owner *owner, const Delta &delta);
     void report(double elapsed);
     void checkLiveness();
-    std::string device(uint32_t ifindex, const CookieState &cookie);
+    std::string device(uint32_t ifindex, const Owner *owner);
 
     std::unique_ptr<bpf_object, decltype(&bpf_object__close)> object{nullptr, bpf_object__close};
     std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> links;
@@ -166,6 +195,7 @@ private:
     int nextId = 1;
     std::unordered_map<std::string, FlowState> flowStates;
     std::unordered_map<uint64_t, CookieState> cookies;
+    std::unordered_map<std::string, Connection> connections;
     std::map<RecordKey, Record> records;
     std::unordered_map<uint32_t, std::string> interfaceNames;
 };
@@ -238,9 +268,13 @@ bool Monitor::open(uint32_t ifindex, std::string &error)
         error = "Process Bandwidth requires the unified cgroup v2 hierarchy.";
         return false;
     }
-    bpf_program *program;
+    bpf_program *program, *snapshotProgram = nullptr;
     bpf_object__for_each_program(program, object.get()) {
         if (!bpf_program__autoload(program)) continue;
+        if (bpf_program__expected_attach_type(program) == BPF_TRACE_ITER) {
+            snapshotProgram = program;
+            continue;
+        }
         const bool socketProgram = bpf_program__type(program) == BPF_PROG_TYPE_CGROUP_SKB;
         bpf_link *link = socketProgram ? bpf_program__attach_cgroup(program, cgroup)
                                        : bpf_program__attach_trace(program);
@@ -252,7 +286,22 @@ bool Monitor::open(uint32_t ifindex, std::string &error)
         links.emplace_back(link, bpf_link__destroy);
     }
     close(cgroup);
+    // After the hooks are attached, so sockets opened meanwhile are stamped either way.
+    if (snapshotProgram) snapshot(snapshotProgram);
     return true;
+}
+
+// Records the owners of all sockets that are already open by running the iterator once.
+void Monitor::snapshot(bpf_program *program)
+{
+    std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> link(bpf_program__attach_iter(program, nullptr),
+                                                                 bpf_link__destroy);
+    if (!link) return;
+    const int iterator = bpf_iter_create(bpf_link__fd(link.get()));
+    if (iterator < 0) return;
+    char buffer[256];
+    while (read(iterator, buffer, sizeof buffer) > 0 || errno == EINTR) {}
+    close(iterator);
 }
 
 void Monitor::readFlows(std::vector<std::pair<FlowKey, FlowValue>> &entries)
@@ -340,9 +389,9 @@ Record &Monitor::record(const RecordKey &key, const Owner *owner)
     return created;
 }
 
-std::string Monitor::device(uint32_t ifindex, const CookieState &cookie)
+std::string Monitor::device(uint32_t ifindex, const Owner *owner)
 {
-    if (cookie.owned && cookie.owner.netns && cookie.owner.netns != hostNetns) return "container";
+    if (owner && owner->netns && owner->netns != hostNetns) return "container";
     auto found = interfaceNames.find(ifindex);
     if (found != interfaceNames.end()) return found->second;
     char name[IF_NAMESIZE] = "";
@@ -351,15 +400,14 @@ std::string Monitor::device(uint32_t ifindex, const CookieState &cookie)
     return result;
 }
 
-void Monitor::add(const CookieState &cookie, const Delta &delta)
+void Monitor::add(const Owner *owner, const Delta &delta)
 {
     // Traffic in other network namespaces uses their own interface numbers.
-    if (selectedIfindex && cookie.owned && cookie.owner.netns && cookie.owner.netns != hostNetns) return;
-    Record &target = cookie.owned
-        ? record({cookie.owner.pid, cookie.owner.start}, &cookie.owner) : record(kernelRecord, nullptr);
+    if (selectedIfindex && owner && owner->netns && owner->netns != hostNetns) return;
+    Record &target = owner ? record({owner->pid, owner->start}, owner) : record(kernelRecord, nullptr);
     target.sent += delta.sent;
     target.received += delta.received;
-    target.deviceBytes[device(delta.ifindex, cookie)] += delta.sent + delta.received;
+    target.deviceBytes[device(delta.ifindex, owner)] += delta.sent + delta.received;
     char text[INET6_ADDRSTRLEN] = "";
     if (!inet_ntop(delta.family == 6 ? AF_INET6 : AF_INET, delta.remote.data(), text, sizeof text))
         return;
@@ -401,7 +449,7 @@ void Monitor::tick(double elapsed)
             present.insert(std::move(id));
         }
         if (!sent && !received) continue;
-        Delta delta{key.ifindex, key.family, {}, sent, received};
+        Delta delta{key.ifindex, key.family, key.protocol, key.localPort, key.remotePort, {}, sent, received};
         std::memcpy(delta.remote.data(), key.remote, sizeof key.remote);
         deltas[key.cookie].push_back(delta);
     }
@@ -414,21 +462,53 @@ void Monitor::tick(double elapsed)
     }
     std::unordered_set<uint64_t> live;
     for (const auto &[key, value] : entries) live.insert(key.cookie);
-    for (auto it = cookies.begin(); it != cookies.end();) {
-        CookieState &state = it->second;
+    // Owned sockets first, so their connections are known when matching unowned traffic.
+    for (auto &[cookie, state] : cookies) {
         Owner owner{};
-        uint64_t cookie = it->first;
+        uint64_t id = cookie;
         // The latest user of a socket receives its new traffic, e.g. after a fork.
-        if (!state.pending.empty() && bpf_map_lookup_elem(ownersFd, &cookie, &owner) == 0 && owner.pid) {
+        if (!state.pending.empty() && bpf_map_lookup_elem(ownersFd, &id, &owner) == 0 && owner.pid) {
             state.owned = true;
             state.owner = owner;
         }
-        if (!state.pending.empty() && (state.owned || ++state.age >= ownerGraceTicks)) {
-            for (const Delta &delta : state.pending) add(state, delta);
-            state.pending.clear();
+        if (!state.owned) continue;
+        for (const Delta &delta : state.pending) {
+            add(&state.owner, delta);
+            if (!delta.localPort || !delta.remotePort) continue;
+            const std::string key = connectionKey(delta);
+            auto found = connections.find(key);
+            if (found == connections.end() && connections.size() >= maximumConnections) continue;
+            Connection &connection = found != connections.end() ? found->second : connections[key];
+            connection.owner = state.owner;
+            connection.lastTick = ticks;
         }
-        it = state.pending.empty() && !live.count(cookie) ? cookies.erase(it) : std::next(it);
+        state.pending.clear();
     }
+    // Packets the kernel sends or receives for a connection without its socket, such as
+    // acknowledgements and resets after a program closed it, belong to the program that
+    // last used the same connection.
+    for (auto it = cookies.begin(); it != cookies.end();) {
+        CookieState &state = it->second;
+        if (!state.pending.empty()) {
+            const bool expired = ++state.age >= ownerGraceTicks;
+            std::vector<Delta> waiting;
+            for (const Delta &delta : state.pending) {
+                auto found = delta.localPort && delta.remotePort ? connections.find(connectionKey(delta))
+                                                                 : connections.end();
+                if (found != connections.end())
+                    add(&found->second.owner, delta);
+                else if (expired)
+                    add(nullptr, delta);
+                else
+                    waiting.push_back(delta);
+            }
+            state.pending.swap(waiting);
+        }
+        it = state.pending.empty() && !live.count(it->first) ? cookies.erase(it) : std::next(it);
+    }
+    if (ticks % 30 == 0)
+        for (auto it = connections.begin(); it != connections.end();)
+            it = ticks - it->second.lastTick > connectionMemoryTicks ? connections.erase(it) : std::next(it);
     report(elapsed);
     if (ticks % livenessTicks == 0) checkLiveness();
     const uint32_t zero = 0;

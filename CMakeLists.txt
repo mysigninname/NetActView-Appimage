@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.3.0 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.3.1 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)

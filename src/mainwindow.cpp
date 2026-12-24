@@ -678,8 +678,9 @@ MainWindow::MainWindow()
         QMessageBox::information(this, tr("Process Bandwidth help"),
             tr("Process Bandwidth shows which programs are sending and receiving data. The kernel "
                "counts the bytes of every TCP, UDP and other socket packet (including IP headers and "
-               "retransmissions) with eBPF, and records which process uses each socket when it "
-               "connects, sends or receives, so even programs that exit within a second are named. "
+               "retransmissions) with eBPF. It records which process uses each socket when it "
+               "connects, sends, receives or closes, and which processes own the sockets already "
+               "open when monitoring starts, so even programs that exit within a second are named. "
                "Sent and Received are the rates over the last second. Totals and idle processes are "
                "kept, including across restarts, until you press Clear.\n\n"
                "Select one interface or all active non-loopback interfaces, then press Start "
@@ -687,8 +688,11 @@ MainWindow::MainWindow()
                "later. The helper runs as your user and keeps only the capability needed to read "
                "the kernel counters. Packet contents are never read. It stops when you press Stop "
                "or close NetactView.\n\n"
-               "Traffic of sockets no process has used, such as kernel WireGuard tunnels, is shown "
-               "as Kernel (no process). Traffic of processes in containers with their own network "
+               "Packets the kernel sends for a connection after its program has closed it, such as "
+               "acknowledgements and resets, are shown under the program that last used that "
+               "connection. Traffic of sockets that belong to no program, such as kernel WireGuard "
+               "tunnels or resets for unknown connections, is shown as Kernel (no process). Traffic "
+               "of processes in containers with their own network "
                "is shown on the interface \"container\". Process names come from each program's "
                "command line, so they may be paths or names chosen by the program.\n\n"
                "Expand a row to see the remote addresses it exchanged data with; connections to "
@@ -1689,7 +1693,8 @@ void MainWindow::syncBandwidthModel()
         const QString name = group.kernel ? tr("Kernel (no process)") : group.name;
         setBandwidthCell(cells[BandwidthProcess], name, name.toCaseFolded());
         first->setToolTip(group.kernel
-            ? tr("Traffic of sockets no process has used, such as kernel network tunnels.")
+            ? tr("Traffic of sockets that belong to no program, such as kernel network tunnels or "
+                 "resets for connections no program has used.")
             : group.paths.join(QLatin1Char('\n')));
         QString pids;
         if (group.pids.size() == 1)

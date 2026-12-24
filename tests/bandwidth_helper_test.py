@@ -170,5 +170,61 @@ class BandwidthHelperTest(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+    @unittest.skipUnless(LIVE, "live monitoring requires an explicitly enabled isolated root environment")
+    def test_attributes_connections_without_socket_use(self):
+        # A connection opened before monitoring that only carries kernel keepalive probes.
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        client = socket.create_connection(server.getsockname())
+        peer, _ = server.accept()
+        for end in (client, peer):
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            end.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 1)
+            end.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
+        process = subprocess.Popen([HELPER, "--monitor", "lo"], env=nobody_env(),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # A program that closes a connection, after which the kernel resets it on its behalf.
+        closer = None
+        records = {}
+        try:
+            stream = process.stdout
+            self.assertEqual(json.loads(stream.readline()), {"ready": True})
+            closer = subprocess.Popen([sys.executable, "-c",
+                                       "import socket, sys, time\n"
+                                       "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1)\n"
+                                       "print(s.getsockname()[1], flush=True)\n"
+                                       "c, _ = s.accept(); c.sendall(b'hello'); c.close()\n"
+                                       "time.sleep(30)"], stdout=subprocess.PIPE, text=True)
+            port = int(closer.stdout.readline())
+            with socket.create_connection(("127.0.0.1", port)) as late:
+                late.recv(5)
+                time.sleep(0.3)
+                late.sendall(b"after close")  # answered by a reset from the kernel
+                time.sleep(0.3)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if not select.select([stream], [], [], deadline - time.monotonic())[0]:
+                    break
+                record = json.loads(stream.readline())
+                if record["event"] == "set":
+                    records[record["pid"]] = record
+        finally:
+            if closer:
+                closer.kill()
+                closer.wait()
+                closer.stdout.close()
+            process.stdin.close()
+            process.wait(5)
+            process.stdout.close()
+            process.stderr.close()
+            for end in (client, peer, server):
+                end.close()
+        self.assertIn(os.getpid(), records, "keepalive traffic of a connection opened before start")
+        self.assertGreater(records[os.getpid()]["sent"], 0)
+        self.assertIn(closer.pid, records, "traffic of the closing program")
+        self.assertNotIn(0, records, "traffic was left without a process")
+
+
 if __name__ == "__main__":
     unittest.main()

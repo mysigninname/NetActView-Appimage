@@ -181,17 +181,24 @@ the row's share of all traffic. Choose one interface or **All active interfaces*
 
 The kernel counts every packet of every socket (TCP, UDP and other protocols,
 IPv4 and IPv6) with eBPF programs attached to the root cgroup, keyed by socket,
-interface and remote address. Byte counts are IP-level, so they include
+interface, remote address and ports. Byte counts are IP-level, so they include
 protocol headers and retransmissions. eBPF hooks on connect, accept, listen,
-send and receive record which process uses each socket at that moment, so even
-programs that exit within a fraction of a second, such as DNS tools, are named.
-No packet is copied to user space and nothing is captured.
+send, receive and close record which process uses each socket at that moment,
+so even programs that exit within a fraction of a second, such as DNS tools,
+are named. When monitoring starts, a one-time eBPF iterator records the owners
+of all sockets that are already open, so idle connections are attributed too.
+Packets that the kernel sends or receives for a connection without its socket,
+such as acknowledgements and resets after a program closed it, are attributed
+to the program that last used the same addresses and ports (remembered for
+three minutes, longer than TCP's TIME_WAIT). No packet is copied to user space
+and nothing is captured.
 
 Expand a row to see the remote IP addresses it exchanged data with. Connections
 to the same address on different ports are combined. **Group by program**
 combines processes with the same program name and user into one row; processes
-of different users stay separate. Traffic of sockets no process has used, such
-as kernel WireGuard tunnels, is shown as **Kernel (no process)**. Loopback
+of different users stay separate. Traffic of sockets that belong to no program,
+such as kernel WireGuard tunnels or resets for connections no program has used,
+is shown as **Kernel (no process)**. Loopback
 traffic is counted at both ends: as sent by the sending process and received by
 the receiving one. Traffic of processes in containers with their own network
 namespace is shown on the interface `container`. If the kernel's flow table
