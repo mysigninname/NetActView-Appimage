@@ -18,6 +18,12 @@ int64_t relative(uint32_t value, uint32_t reference)
 }
 }
 
+bool TcpReassembler::hasStream(const std::string &flow, Time now) const
+{
+    const auto it = streams.find(flow);
+    return it != streams.end() && now - it->second.last < std::chrono::seconds(30);
+}
+
 void TcpReassembler::expire(Time now)
 {
     for (auto it = streams.begin(); it != streams.end();) {
@@ -29,7 +35,8 @@ void TcpReassembler::expire(Time now)
 }
 
 TcpResult TcpReassembler::ingest(const std::string &flow, uint32_t sequence, bool syn, bool fin,
-                                 bool rst, const std::vector<uint8_t> &payload, Time now)
+                                 bool rst, const std::vector<uint8_t> &payload, Time now,
+                                 bool allowMidstream)
 {
     TcpResult result;
     expire(now);
@@ -45,18 +52,30 @@ TcpResult TcpReassembler::ingest(const std::string &flow, uint32_t sequence, boo
         }
         if (it == streams.end()) {
             Stream stream;
+            stream.initialSequence = sequence;
+            stream.sawSyn = true;
             stream.next = sequence + 1;
             stream.last = now;
             it = streams.emplace(flow, std::move(stream)).first;
-        } else if (it->second.next != sequence + 1) {
+        } else if (!it->second.sawSyn || it->second.initialSequence != sequence) {
             result.warning = "Unexpected TCP SYN; stream discarded";
             streams.erase(it);
             return result;
         }
         ++sequence;
     } else if (it == streams.end()) {
-        result.warning = "TCP stream started before capture";
-        return result;
+        if (!allowMidstream) {
+            result.warning = "TCP stream started before capture";
+            return result;
+        }
+        if (streams.size() >= maxStreams) {
+            result.warning = "TCP stream limit reached";
+            return result;
+        }
+        Stream stream;
+        stream.next = sequence;
+        stream.last = now;
+        it = streams.emplace(flow, std::move(stream)).first;
     }
     Stream &stream = it->second;
     stream.last = now;

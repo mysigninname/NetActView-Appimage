@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.3.1 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.3.2 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -230,6 +230,10 @@ if(BUILD_TESTING)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_attribution_live_test.py
                          $<TARGET_FILE:netactview-dns-history>)
         set_tests_properties(dns-attribution-live PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME dns-attribution-tcp-live
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_attribution_tcp_live_test.py
+                         $<TARGET_FILE:netactview-dns-history>)
+        set_tests_properties(dns-attribution-tcp-live PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME bandwidth-helper
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bandwidth_helper_test.py
                          $<TARGET_FILE:netactview-bandwidth>)

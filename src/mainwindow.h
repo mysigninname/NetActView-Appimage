@@ -71,6 +71,7 @@ struct DnsAttributionCandidate {
     QString process;
     quint64 timestampNs = 0;
     qint64 receivedAtMs = 0;
+    bool snapshot = false;
 };
 
 class MainWindow : public QMainWindow

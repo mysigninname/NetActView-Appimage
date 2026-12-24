@@ -276,12 +276,17 @@ QString dnsAttributionKey(const QJsonObject &object)
     const QString name = object.value(QStringLiteral("name")).toString().toCaseFolded();
     const int port = object.value(QStringLiteral("serverPort")).toInt(-1);
     const int clientPort = object.value(QStringLiteral("clientPort")).toInt(-1);
+    if ((transport != QLatin1String("UDP") && transport != QLatin1String("TCP")) ||
+        client.isEmpty() || server.isEmpty() || port != 53 || clientPort <= 0 || clientPort > 65535)
+        return {};
+    if (transport == QLatin1String("TCP"))
+        return QStringList{transport, client, QString::number(clientPort), server, QString::number(port)}
+            .join(QLatin1Char('|'));
     const int recordClass = object.value(QStringLiteral("class")).toInt(-1);
     const int id = object.value(QStringLiteral("id")).toInt(-1);
     const int type = object.value(QStringLiteral("type")).toInt(-1);
-    if (transport != QLatin1String("UDP") || client.isEmpty() || server.isEmpty() ||
-        name.isEmpty() || port != 53 || clientPort <= 0 || clientPort > 65535 ||
-        recordClass < 0 || recordClass > 65535 || id < 0 || id > 65535 || type < 0 || type > 65535)
+    if (name.isEmpty() || recordClass < 0 || recordClass > 65535 ||
+        id < 0 || id > 65535 || type < 0 || type > 65535)
         return {};
     return QStringList{transport, client, QString::number(clientPort), server, QString::number(port),
                        QString::number(id), QString::number(type), QString::number(recordClass), name}
@@ -404,6 +409,7 @@ MainWindow::MainWindow()
     dnsInterface->insertItem(0, tr("Select interface"), QString());
     dnsInterface->setCurrentIndex(0);
     dnsStart->setObjectName(QStringLiteral("dnsPeepStart"));
+    dnsCapture->setObjectName(QStringLiteral("dnsCaptureProcess"));
     dnsStart->setCheckable(true);
     dnsStart->setEnabled(false);
     dnsAttribution->setObjectName(QStringLiteral("dnsPeepAttribution"));
@@ -656,12 +662,16 @@ MainWindow::MainWindow()
             tr("DNS History records plaintext UDP and TCP DNS traffic on port 53 on the "
                "selected interface. Select the loopback interface to see queries to a local "
                "DNS stub. Encrypted DNS traffic cannot be decoded by this feature.\n\n"
-               "Optional eBPF process attribution observes outgoing UDP port 53 packets across "
+               "Optional eBPF process attribution observes outgoing UDP port 53 packets and "
+               "TCP port 53 socket ownership across "
                "interfaces in the local network namespace. Enable it before starting capture; "
                "it is covered by the same administrator authorization. Its transient events are matched only against rows from the selected "
-               "interface. It only labels a row when a unique matching query is observed; otherwise "
+               "interface. UDP is matched by query; TCP is matched by connection and timing. "
+               "It only labels a row when a unique match is observed; otherwise "
                "Process and PID remain Unknown. "
-               "TCP queries are not attributed. Kernel BTF and tracing support are required; "
+               "An optional startup socket snapshot covers existing TCP sockets when supported. "
+               "Midstream TCP capture requires a complete DNS message at a packet boundary. "
+               "Kernel BTF and tracing support are required; "
                "on containerized systems the PID may be from the host PID namespace. "
                "Even when attribution is available, a shared resolver such as systemd-resolved "
                "may appear instead of the original application. Short-lived sockets and encrypted "
@@ -1086,7 +1096,8 @@ void MainWindow::startDnsCapture()
             tr("DNS History will inspect plaintext UDP and TCP port 53 traffic on %1. "
                "Names and answers may reveal browsing activity. Capture is local and in memory. "
                "If enabled, eBPF process attribution also observes outgoing UDP "
-               "port 53 packets across interfaces in the local network namespace. Unmatched "
+               "port 53 packets and TCP port 53 socket ownership across interfaces in the local "
+               "network namespace. Unmatched "
                "observations are not saved. "
                "Encrypted DNS cannot be decrypted.\n\nContinue?")
                 .arg(dnsInterface->currentText())) != QMessageBox::Yes) {
@@ -1340,12 +1351,14 @@ void MainWindow::readDnsAttribution(const QJsonObject &object)
     pruneDnsAttributionEvents();
     auto &candidates = dnsAttributionEvents[key];
     const DnsAttributionCandidate candidate{
-        QString::number(pid), process, timestampNs, historyClock.elapsed()};
+        QString::number(pid), process, timestampNs, historyClock.elapsed(),
+        object.value(QStringLiteral("snapshot")).toBool()};
     if (std::none_of(candidates.cbegin(), candidates.cend(), [&candidate](const auto &entry) {
             return entry.pid == candidate.pid && entry.process == candidate.process &&
-                   entry.timestampNs == candidate.timestampNs;
+                   (entry.timestampNs == candidate.timestampNs || (entry.snapshot && candidate.snapshot));
         })) {
-        if (candidates.size() >= 16 || dnsAttributionEvents.size() > 4096) {
+        const int maxCandidates = key.startsWith(QLatin1String("TCP|")) ? 256 : 16;
+        if (candidates.size() >= maxCandidates || dnsAttributionEvents.size() > 4096) {
             dnsAttributionFailed(tr("Too many eBPF events to match reliably."));
             return;
         }
@@ -1394,7 +1407,8 @@ void MainWindow::attributeDnsRows(const QString &key)
                 attribution = candidate;
             }
         }
-        for (int otherRow = 0; otherRow < dnsModel->rowCount(); ++otherRow) {
+        for (int otherRow = 0; !key.startsWith(QLatin1String("TCP|")) &&
+                               otherRow < dnsModel->rowCount(); ++otherRow) {
             if (otherRow == row)
                 continue;
             const auto *otherTime = dnsModel->item(otherRow, 0);

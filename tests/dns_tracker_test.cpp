@@ -40,5 +40,23 @@ int main()
     check(tracker.expire(now + std::chrono::seconds(4)).empty(), "do not expire early");
     const auto expired = tracker.expire(now + std::chrono::seconds(5));
     check(expired.size() == 1 && expired[0].timedOut && expired[0].transport == "TCP", "expire query");
+    query.id = 43;
+    tracker.ingest(query, "UDP", client, server, now);
+    tracker.ingest(query, "UDP", client, server, now + std::chrono::seconds(4));
+    check(tracker.expire(now + std::chrono::milliseconds(8500)).empty(),
+          "refresh timeout for a retransmitted query");
+    const auto refreshedExpiry = tracker.expire(now + std::chrono::seconds(9));
+    check(refreshedExpiry.size() == 1 && refreshedExpiry[0].timedOut,
+          "expire retransmitted query after its refreshed timeout");
+    query.id = 44;
+    tracker.ingest(query, "UDP", client, server, now);
+    auto copied = tracker;
+    response.id = query.id;
+    response.responseCode = 0;
+    response.truncated = false;
+    check(copied.ingest(response, "UDP", server, client, now).size() == 1,
+          "match response in a copied tracker");
+    check(tracker.expire(now + std::chrono::seconds(5)).size() == 1,
+          "preserve expiration in the original tracker after copying");
     std::cout << "DNS tracker tests passed\n";
 }

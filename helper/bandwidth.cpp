@@ -83,10 +83,11 @@ constexpr size_t maximumConnections = 65536;
 constexpr size_t maximumRemotesPerRecord = 256;
 constexpr size_t maximumNameBytes = 1024;
 constexpr unsigned retainedCapability = CAP_BPF;
-// IPv6 hooks are optional so monitoring still works when IPv6 support is absent.
-// The socket snapshot is optional too: without it, only sockets used after start are attributed.
+// IPv6 and ICMP hooks are optional so monitoring still works when those kernel symbols
+// are unavailable. The socket snapshot is optional too.
 const char *const optionalPrograms[] = {"stamp_tcp_v6_connect", "stamp_udpv6_sendmsg", "stamp_udpv6_recvmsg",
-                                        "snapshot_sockets"};
+                                        "snapshot_sockets", "stamp_raw_sendmsg", "stamp_rawv6_sendmsg",
+                                        "stamp_ping_v4_sendmsg", "stamp_ping_v6_sendmsg"};
 
 int outputFd = -1;
 

@@ -15,8 +15,10 @@ class Pipeline {
 public:
     PacketResult ingest(const std::vector<uint8_t> &ipPacket,
                         const std::set<std::string> &localAddresses, Tracker::Time now);
+    PacketResult ingest(const Packet &packet, Tracker::Time now);
     std::vector<Event> expire(Tracker::Time now);
 private:
+    void ingestPacket(const Packet &packet, PacketResult &result, Tracker::Time now);
     Tracker tracker;
     TcpReassembler tcp;
 };

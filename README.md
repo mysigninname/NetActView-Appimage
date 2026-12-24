@@ -196,9 +196,10 @@ and nothing is captured.
 Expand a row to see the remote IP addresses it exchanged data with. Connections
 to the same address on different ports are combined. **Group by program**
 combines processes with the same program name and user into one row; processes
-of different users stay separate. Traffic of sockets that belong to no program,
-such as kernel WireGuard tunnels or resets for connections no program has used,
-is shown as **Kernel (no process)**. Loopback
+of different users stay separate. ICMP echo traffic is attributed to the process
+using raw or ping sockets, including `ping`. Traffic of sockets that belong to
+no program, such as kernel WireGuard tunnels or resets for connections no
+program has used, is shown as **Kernel (no process)**. Loopback
 traffic is counted at both ends: as sent by the sending process and received by
 the receiving one. Traffic of processes in containers with their own network
 namespace is shown on the interface `container`. If the kernel's flow table
@@ -234,11 +235,18 @@ local DNS stub.
 
 Process and PID are **Unknown** unless you enable **Use eBPF process
 attribution** before starting capture. While active, eBPF observes outgoing UDP
-port 53 packets across interfaces in the local network namespace; DNS History
-only displays packets from the selected interface. Transient events are matched
-in memory by both endpoints, DNS question and timing. Attribution requires
+port 53 packets and TCP port 53 socket ownership across interfaces in the local
+network namespace; DNS History only displays packets from the selected
+interface. UDP events are matched by endpoints, DNS question and timing; TCP
+events are matched conservatively by connection and timing. A startup socket
+snapshot records owners of existing TCP connections when supported; snapshot
+and send events are considered only within 100 ms of the observed query.
+Attribution requires
 kernel BTF (`/sys/kernel/btf/vmlinux`) and BPF tracing attachment support; the
-old syscall tracefs paths are not used. TCP and unmatched queries show **Unknown**.
+old syscall tracefs paths are not used. Ambiguous or unmatched queries show **Unknown**.
+For a TCP connection established before capture, reassembly can start only when
+a complete DNS message begins at a captured packet boundary; partial or
+out-of-order initial messages may be missed.
 The Process column shows the Linux process name, not the worker thread name.
 An application subprocess or a shared resolver such as systemd-resolved can
 appear instead of the parent application. In PID namespaces, a reported PID

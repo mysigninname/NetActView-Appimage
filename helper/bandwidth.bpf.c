@@ -290,5 +290,9 @@ STAMP(udp_sendmsg)
 STAMP(udp_recvmsg)
 STAMP(udpv6_sendmsg)
 STAMP(udpv6_recvmsg)
+STAMP(raw_sendmsg)
+STAMP(rawv6_sendmsg)
+STAMP(ping_v4_sendmsg)
+STAMP(ping_v6_sendmsg)
 
 char LICENSE[] SEC("license") = "GPL";

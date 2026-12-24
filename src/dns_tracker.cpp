@@ -39,16 +39,16 @@ std::string responseCodeName(uint8_t code)
 std::vector<Event> Tracker::expire(Time now)
 {
     std::vector<Event> events;
-    for (auto it = pending.begin(); it != pending.end();) {
-        if (now - it->second.timestamp >= std::chrono::seconds(5)) {
-            Event event = std::move(it->second.event);
-            event.timedOut = true;
-            event.result = "No response within 5 seconds";
-            events.push_back(std::move(event));
-            it = pending.erase(it);
-        } else {
-            ++it;
-        }
+    while (!expirations.empty() &&
+           now - expirations.begin()->first >= std::chrono::seconds(5)) {
+        const auto expiration = expirations.begin();
+        const auto found = pending.find(expiration->second);
+        Event event = std::move(found->second.event);
+        event.timedOut = true;
+        event.result = "No response within 5 seconds";
+        events.push_back(std::move(event));
+        pending.erase(found);
+        expirations.erase(expiration);
     }
     return events;
 }
@@ -63,7 +63,9 @@ std::vector<Event> Tracker::ingest(const Message &message, const std::string &tr
     if (!message.response) {
         auto found = pending.find(id);
         if (found != pending.end()) {
+            expirations.erase({found->second.timestamp, id});
             found->second.timestamp = now;
+            expirations.emplace(now, id);
         } else if (pending.size() < 4096) {
             Event event{transport, client.address, server.address, message.name};
             event.id = message.id;
@@ -73,6 +75,7 @@ std::vector<Event> Tracker::ingest(const Message &message, const std::string &tr
             event.queryTimestampNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 now.time_since_epoch()).count();
             event.type = message.type;
+            expirations.emplace(now, id);
             pending.emplace(id, Pending{std::move(event), now});
         } else {
             Event event{transport, client.address, server.address, message.name,
@@ -91,6 +94,7 @@ std::vector<Event> Tracker::ingest(const Message &message, const std::string &tr
     auto found = pending.find(id);
     if (found == pending.end()) return events;
     Event event = std::move(found->second.event);
+    expirations.erase({found->second.timestamp, id});
     pending.erase(found);
     if (message.responseCode) {
         event.result = responseCodeName(message.responseCode);

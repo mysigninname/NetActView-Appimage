@@ -161,9 +161,10 @@ int capture(const char *interfaceName, bool withAttribution)
         return 1;
     }
     std::string attributionError;
+    std::string attributionWarning;
     DnsAttributionHandle attribution;
     if (withAttribution)
-        attribution = openDnsAttribution(attributionError);
+        attribution = openDnsAttribution(attributionError, attributionWarning);
     __user_cap_header_struct capHeader{_LINUX_CAPABILITY_VERSION_3, 0};
     __user_cap_data_struct caps[2]{};
     uid_t realUid, effectiveUid, savedUid;
@@ -201,7 +202,9 @@ int capture(const char *interfaceName, bool withAttribution)
     }
     if (!sendLine(attribution ? "{\"ready\":true,\"attributionReady\":true}" : "{\"ready\":true}") ||
         (!attributionError.empty() &&
-         !sendLine("{\"attributionError\":" + jsonString(attributionError) + "}"))) {
+         !sendLine("{\"attributionError\":" + jsonString(attributionError) + "}")) ||
+        (!attributionWarning.empty() &&
+         !sendLine("{\"warning\":" + jsonString(attributionWarning) + ",\"count\":1}"))) {
         close(fd);
         return 1;
     }
@@ -298,7 +301,7 @@ int capture(const char *interfaceName, bool withAttribution)
         }
         if (!local.count(outgoing ? candidate->source.address : candidate->destination.address))
             continue;
-        auto result = pipeline.ingest(wire, local, now);
+        auto result = pipeline.ingest(*candidate, now);
         for (const auto &warning : result.warnings) {
             if (warnings == 0) firstWarning = warning;
             if (warnings < ULLONG_MAX) ++warnings;

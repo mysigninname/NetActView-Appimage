@@ -10,6 +10,6 @@ struct DnsAttributionDeleter {
 };
 using DnsAttributionHandle = std::unique_ptr<DnsAttribution, DnsAttributionDeleter>;
 
-DnsAttributionHandle openDnsAttribution(std::string &error);
+DnsAttributionHandle openDnsAttribution(std::string &error, std::string &warning);
 int dnsAttributionFd(const DnsAttribution &attribution);
 bool consumeDnsAttribution(DnsAttribution &attribution);

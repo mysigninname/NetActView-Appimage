@@ -68,6 +68,17 @@ int main()
           "decode REFUSED response code from DNS wire");
     check(pipeline.ingest(ipUdp(query, false), {"198.51.100.1"}, now).events.empty(),
           "ignore packets outside local addresses");
+    std::string parseError;
+    const auto parsed = dns::parseIpPacket(ipUdp(query, false), local, parseError);
+    check(parsed.has_value(), "parse packet before pipeline ingestion");
+    dns::Pipeline parsedPipeline;
+    check(parsedPipeline.ingest(*parsed, now).events.empty(),
+          "ingest a parsed packet without parsing the IP packet again");
+    const auto parsedAnswer = dns::parseIpPacket(ipUdp(answer, true), local, parseError);
+    check(parsedAnswer.has_value(), "parse response before pipeline ingestion");
+    const auto parsedResult = parsedPipeline.ingest(*parsedAnswer, now);
+    check(parsedResult.events.size() == 1 && parsedResult.events[0].result == "A: 192.0.2.3",
+          "match response after ingesting parsed packets");
     pipeline.ingest(ipTcp({}, false, 100, true), local, now);
     pipeline.ingest(ipTcp({}, true, 200, true), local, now);
     std::vector<uint8_t> framedQuery{0, static_cast<uint8_t>(query.size())};
@@ -79,5 +90,17 @@ int main()
     const auto tcp = pipeline.ingest(ipTcp(framedAnswer, true, 201, false), local, now);
     check(tcp.events.size() == 1 && tcp.events[0].transport == "TCP" &&
           tcp.events[0].result == "A: 192.0.2.3", "segmented TCP query and response");
+    dns::Pipeline existing;
+    check(existing.ingest(ipTcp(framedQuery, false, 5000, false), local, now).events.empty(),
+          "accept a complete query on a pre-existing TCP connection");
+    const auto existingResponse = existing.ingest(ipTcp(framedAnswer, true, 9000, false), local, now);
+    check(existingResponse.events.size() == 1 &&
+          existingResponse.events[0].result == "A: 192.0.2.3",
+          "match a response on a pre-existing TCP connection");
+    dns::Pipeline unknownBoundary;
+    const auto partial = unknownBoundary.ingest(
+        ipTcp({framedQuery.begin(), framedQuery.begin() + 10}, false, 1000, false), local, now);
+    check(partial.events.empty() && !partial.warnings.empty(),
+          "do not infer a TCP frame boundary from an incomplete message");
     std::cout << "DNS pipeline tests passed\n";
 }

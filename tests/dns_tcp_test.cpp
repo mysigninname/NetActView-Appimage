@@ -24,6 +24,8 @@ int main()
     check(assembled.messages.size() == 1 && assembled.messages[0].size() == 12 &&
           assembled.messages[0][0] == 1, "reassemble DNS frame");
     check(streams.ingest("flow", 101, false, false, false, frame, now).messages.empty(), "ignore retransmission");
+    check(streams.ingest("flow", 100, true, false, false, {}, now).warning.empty(),
+          "accept a retransmitted SYN after data");
     auto two = frame;
     two.insert(two.end(), frame.begin(), frame.end());
     check(streams.ingest("flow", 115, false, false, false, two, now).messages.size() == 2,

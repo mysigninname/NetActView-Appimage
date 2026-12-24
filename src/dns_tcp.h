@@ -17,7 +17,8 @@ class TcpReassembler {
 public:
     using Time = std::chrono::steady_clock::time_point;
     TcpResult ingest(const std::string &flow, uint32_t sequence, bool syn, bool fin, bool rst,
-                     const std::vector<uint8_t> &payload, Time now);
+                     const std::vector<uint8_t> &payload, Time now, bool allowMidstream = false);
+    bool hasStream(const std::string &flow, Time now) const;
     void expire(Time now);
 private:
     struct Segment {
@@ -25,6 +26,8 @@ private:
         std::vector<uint8_t> payload;
     };
     struct Stream {
+        uint32_t initialSequence = 0;
+        bool sawSyn = false;
         uint32_t next = 0;
         Time last;
         std::vector<uint8_t> buffer;

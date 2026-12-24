@@ -4,7 +4,9 @@
 #include "dns_message.h"
 #include <chrono>
 #include <map>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dns {
@@ -28,7 +30,12 @@ public:
                               const Endpoint &source, const Endpoint &destination, Time now);
     std::vector<Event> expire(Time now);
 private:
-    struct Pending { Event event; Time timestamp; };
+    using Expirations = std::set<std::pair<Time, std::string>>;
+    struct Pending {
+        Event event;
+        Time timestamp;
+    };
     std::map<std::string, Pending> pending;
+    Expirations expirations;
 };
 }

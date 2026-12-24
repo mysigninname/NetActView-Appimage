@@ -3,6 +3,7 @@ import json
 import os
 import pwd
 import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -154,6 +155,26 @@ class BandwidthHelperTest(unittest.TestCase):
             self.assertIsNotNone(short, "traffic of a short-lived process was not attributed")
             self.assertIn("python", short["name"])
             self.assertGreaterEqual(short["sent"], 3000)
+
+            if shutil.which("ping"):
+                ping = subprocess.Popen(
+                    ["ping", "-n", "-4", "-c", "3", "-s", "56", "-i", "0.1", "127.0.0.1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                _, ping_error = ping.communicate(timeout=10)
+                self.assertEqual(ping.returncode, 0, ping_error)
+                ping_record = None
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    record = read_record(deadline - time.monotonic())
+                    if record is None:
+                        break
+                    if record["event"] == "set" and record["pid"] == ping.pid:
+                        ping_record = record
+                        break
+                self.assertIsNotNone(ping_record, "ICMP echo traffic was not attributed to ping")
+                self.assertIn("ping", ping_record["name"].lower())
+                self.assertGreaterEqual(ping_record["sent"], 3 * 84)
+                self.assertGreaterEqual(ping_record["received"], 3 * 84)
         finally:
             stop.set()
             if worker.is_alive():

@@ -33,6 +33,7 @@
 #include <QLabel>
 #include <QNetworkInterface>
 #include <QTimer>
+#include <QSignalBlocker>
 #include <QtTest>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -163,7 +164,7 @@ private slots:
             if (!dialog)
                 return;
             seen = dialog->text().contains(QStringLiteral("systemd-resolved")) &&
-                   dialog->text().contains(QStringLiteral("TCP queries are not attributed")) &&
+                   dialog->text().contains(QStringLiteral("TCP is matched by connection")) &&
                    dialog->text().contains(QStringLiteral("Unknown")) &&
                    dialog->text().contains(QStringLiteral("Install or update privileged helpers")) &&
                    dialog->text().contains(QStringLiteral("separately authorized"));
@@ -171,6 +172,62 @@ private slots:
         });
         action->trigger();
         QVERIFY(seen);
+    }
+
+    void dnsHistoryAttributesTcpByConnectionAndRejectsAmbiguity()
+    {
+        MainWindow window;
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("dnsPeepStart"));
+        auto *attribution = window.findChild<QCheckBox *>(QStringLiteral("dnsPeepAttribution"));
+        auto *capture = window.findChild<QProcess *>(QStringLiteral("dnsCaptureProcess"));
+        auto *table = window.findChild<QTableView *>(QStringLiteral("dnsPeepTable"));
+        QVERIFY(start && attribution && capture && table);
+        const auto processFor = [table](const QString &name, int column) {
+            for (int row = 0; row < table->model()->rowCount(); ++row) {
+                if (table->model()->index(row, 4).data().toString() == name)
+                    return table->model()->index(row, column).data().toString();
+            }
+            return QString();
+        };
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        attribution->setChecked(true);
+        capture->start(QStringLiteral("/bin/cat"));
+        QVERIFY(capture->waitForStarted());
+        const auto send = [capture](const QByteArray &line) { capture->write(line + '\n'); };
+        send("{\"ready\":true,\"attributionReady\":true}");
+        send("{\"attribution\":true,\"transport\":\"TCP\",\"client\":\"::1\",\"clientPort\":4444,"
+             "\"server\":\"::1\",\"serverPort\":53,\"timestampNs\":\"1000000000\","
+             "\"pid\":\"42\",\"process\":\"resolver\",\"snapshot\":true}");
+        send("{\"transport\":\"TCP\",\"client\":\"::1\",\"clientPort\":4444,\"server\":\"::1\","
+             "\"serverPort\":53,\"queryTimestampNs\":\"1050000000\",\"name\":\"example.com\","
+             "\"type\":1,\"id\":1,\"class\":1,\"result\":\"A: 192.0.2.3\"}");
+        QTRY_COMPARE(table->model()->rowCount(), 1);
+        QTRY_COMPARE(processFor(QStringLiteral("example.com"), 7), QStringLiteral("resolver"));
+        QCOMPARE(processFor(QStringLiteral("example.com"), 8), QStringLiteral("42"));
+        send("{\"attribution\":true,\"transport\":\"TCP\",\"client\":\"::1\",\"clientPort\":4444,"
+             "\"server\":\"::1\",\"serverPort\":53,\"timestampNs\":\"1040000000\","
+             "\"pid\":\"43\",\"process\":\"other\"}");
+        QTRY_COMPARE(processFor(QStringLiteral("example.com"), 7), QStringLiteral("Unknown"));
+        QCOMPARE(processFor(QStringLiteral("example.com"), 8), QStringLiteral("Unknown"));
+        send("{\"transport\":\"TCP\",\"client\":\"::1\",\"clientPort\":5555,\"server\":\"::1\","
+             "\"serverPort\":53,\"queryTimestampNs\":\"2050000000\",\"name\":\"example.net\","
+             "\"type\":1,\"id\":2,\"class\":1,\"result\":\"A: 192.0.2.4\"}");
+        QTRY_COMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(processFor(QStringLiteral("example.net"), 7), QStringLiteral("Unknown"));
+        send("{\"attribution\":true,\"transport\":\"TCP\",\"client\":\"::1\",\"clientPort\":5555,"
+             "\"server\":\"::1\",\"serverPort\":53,\"timestampNs\":\"2000000000\","
+             "\"pid\":\"44\",\"process\":\"client\"}");
+        QTRY_COMPARE(processFor(QStringLiteral("example.net"), 7), QStringLiteral("client"));
+        QCOMPARE(processFor(QStringLiteral("example.net"), 8), QStringLiteral("44"));
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(false);
+        }
+        capture->closeWriteChannel();
+        QVERIFY(capture->waitForFinished());
     }
 
     void dnsHistoryCopiesSelectedRowsAndClickedColumn()
