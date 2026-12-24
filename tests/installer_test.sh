@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 6 ]; then
-    echo "Usage: installer_test.sh CONNECTION_HELPER CONNECTION_POLICY DNS_HISTORY DNS_POLICY BANDWIDTH_HELPER BANDWIDTH_POLICY" >&2
+if [ "$#" -ne 8 ]; then
+    echo "Usage: installer_test.sh CONNECTION_HELPER CONNECTION_POLICY DNS_HISTORY DNS_POLICY BANDWIDTH_HELPER BANDWIDTH_POLICY ACTIVITY_HELPER ACTIVITY_POLICY" >&2
     exit 2
 fi
 
@@ -12,8 +12,12 @@ dns_history=$3
 dns_policy=$4
 bandwidth_helper=$5
 bandwidth_policy=$6
+activity_helper=$7
+activity_policy=$8
 installed_bandwidth=/usr/local/libexec/netactview-bandwidth
 installed_bandwidth_policy=/usr/share/polkit-1/actions/org.netactview.bandwidth.policy
+installed_activity=/usr/local/libexec/netactview-activity
+installed_activity_policy=/usr/share/polkit-1/actions/org.netactview.activity.policy
 installed_connection=/usr/local/libexec/netactview-helper
 installed_dns=/usr/local/libexec/netactview-dns-history
 installed_connection_policy=/usr/share/polkit-1/actions/org.netactview.inspect.policy
@@ -23,7 +27,7 @@ old_dns_attribution=/usr/local/libexec/netactview-dns-attribution
 old_dns_policy=/usr/share/polkit-1/actions/org.netactview.dns-attribution.policy
 
 for path in "$installed_connection" "$installed_dns" "$installed_connection_policy" "$installed_dns_policy" \
-            "$installed_bandwidth" "$installed_bandwidth_policy" \
+            "$installed_bandwidth" "$installed_bandwidth_policy" "$installed_activity" "$installed_activity_policy" \
             "$old_dns_capture" "$old_dns_attribution" "$old_dns_policy"; do
     test ! -e "$path"
 done
@@ -47,8 +51,14 @@ cmp "$connection_policy" "$installed_connection_policy"
 cmp "$dns_policy" "$installed_dns_policy"
 cmp "$bandwidth_helper" "$installed_bandwidth"
 cmp "$bandwidth_policy" "$installed_bandwidth_policy"
+cmp "$activity_helper" "$installed_activity"
+cmp "$activity_policy" "$installed_activity_policy"
 test "$(stat -c '%u:%g:%a' "$installed_bandwidth")" = 0:0:755
 test "$(stat -c '%u:%g:%a' "$installed_bandwidth_policy")" = 0:0:644
+test "$(stat -c '%u:%g:%a' "$installed_activity")" = 0:0:755
+test "$(stat -c '%u:%g:%a' "$installed_activity_policy")" = 0:0:644
+grep -q '<annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/netactview-activity</annotate>' \
+    "$installed_activity_policy"
 grep -q '<annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/netactview-bandwidth</annotate>' \
     "$installed_bandwidth_policy"
 test "$(stat -c '%u:%g:%a' "$installed_connection")" = 0:0:755

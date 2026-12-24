@@ -11,6 +11,7 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QHostInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -26,6 +27,7 @@
 #include <QDBusVariant>
 #include <QTableView>
 #include <QTabWidget>
+#include <QTextBrowser>
 #include <QTreeView>
 #include <QPushButton>
 #include <QCheckBox>
@@ -153,6 +155,79 @@ private slots:
         QVERIFY(!start->isEnabled());
     }
 
+    void connectionsActivityFiltersAndAlerts()
+    {
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("activityTable"));
+        auto *tcp = window.findChild<QAction *>(QStringLiteral("activityProtocolTCP"));
+        auto *udp = window.findChild<QAction *>(QStringLiteral("activityProtocolUDP"));
+        auto *icmp6 = window.findChild<QAction *>(QStringLiteral("activityProtocolICMPv6"));
+        auto *exclusions = window.findChild<QLineEdit *>(QStringLiteral("activityExclusions"));
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("activityStart"));
+        auto *clear = window.findChild<QPushButton *>(QStringLiteral("activityClear"));
+        auto *status = window.findChild<QLabel *>(QStringLiteral("activityStatus"));
+        auto *monitor = window.findChild<QProcess *>(QStringLiteral("activityMonitor"));
+        QVERIFY(table && tcp && udp && icmp6 && exclusions && start && clear && status && monitor);
+        QVERIFY(!start->isChecked());
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        monitor->start(QStringLiteral("/bin/cat"));
+        QVERIFY(monitor->waitForStarted());
+        const auto send = [monitor](const QByteArray &line) { monitor->write(line + '\n'); };
+        send("{\"event\":\"ready\"}");
+        send("{\"event\":\"activity\",\"protocol\":\"TCP\",\"pid\":42,\"process\":\"curl\","
+             "\"local\":\"127.0.0.1\",\"remote\":\"127.0.0.1\",\"localPort\":1234,"
+             "\"remotePort\":80,\"direction\":\"connection\",\"durationNs\":5000000000}");
+        send("{\"event\":\"activity\",\"protocol\":\"ICMP\",\"pid\":43,\"process\":\"ping\","
+             "\"local\":\"0.0.0.0\",\"remote\":\"127.0.0.1\",\"localPort\":0,"
+             "\"remotePort\":0,\"direction\":\"sent\",\"durationNs\":0}");
+        send("{\"event\":\"activity\",\"protocol\":\"ICMP\",\"pid\":0,\"process\":\"\","
+             "\"local\":\"0.0.0.0\",\"remote\":\"127.0.0.1\",\"localPort\":0,"
+             "\"remotePort\":0,\"direction\":\"received\",\"durationNs\":0}");
+        send("{\"event\":\"activity\",\"protocol\":\"ICMP\",\"pid\":44,\"process\":\"odd,name\","
+             "\"local\":\"0.0.0.0\",\"remote\":\"127.0.0.1\",\"localPort\":0,"
+             "\"remotePort\":0,\"direction\":\"sent\",\"durationNs\":0}");
+        QTRY_COMPARE(table->model()->rowCount(), 4);
+        QVERIFY(status->text().contains(QStringLiteral("4 matching")));
+        QCOMPARE(table->model()->index(0, 7).data().toString(), QStringLiteral("5000.0 ms"));
+        tcp->setChecked(false);
+        udp->setChecked(false);
+        icmp6->setChecked(false);
+        QCOMPARE(table->model()->rowCount(), 3);
+        exclusions->setText(QStringLiteral("ping, curl, odd\\,name"));
+        QCOMPARE(table->model()->rowCount(), 1);
+        QCOMPARE(table->model()->index(0, 3).data().toString(), QStringLiteral("Unknown"));
+        QVERIFY(status->text().contains(QStringLiteral("1 matching")));
+        send("{\"event\":\"loss\",\"kernel\":2,\"pending\":1}");
+        QTRY_VERIFY(status->text().contains(QStringLiteral("alerts may be incomplete")));
+        clear->click();
+        QCOMPARE(table->model()->rowCount(), 0);
+        QVERIFY(status->text().contains(QStringLiteral("alerts may be incomplete")));
+        const QByteArray burst = "{\"event\":\"activity\",\"protocol\":\"ICMP\",\"pid\":0,\"process\":\"\","
+                                 "\"local\":\"0.0.0.0\",\"remote\":\"127.0.0.1\",\"localPort\":0,"
+                                 "\"remotePort\":0,\"direction\":\"sent\",\"durationNs\":0}";
+        for (int i = 0; i < 300; ++i)
+            send(burst);
+        QTRY_COMPARE(table->model()->rowCount(), 300);
+        clear->click();
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(false);
+        }
+        monitor->closeWriteChannel();
+        QVERIFY(monitor->waitForFinished());
+        window.close();
+        MainWindow restored;
+        QCOMPARE(restored.findChild<QLineEdit *>(QStringLiteral("activityExclusions"))->text(),
+                 QStringLiteral("ping, curl, odd\\,name"));
+        QVERIFY(!restored.findChild<QAction *>(QStringLiteral("activityProtocolTCP"))->isChecked());
+        QVERIFY(restored.findChild<QAction *>(QStringLiteral("activityProtocolICMP"))->isChecked());
+        QVERIFY(!restored.findChild<QPushButton *>(QStringLiteral("activityStart"))->isChecked());
+    }
+
     void dnsHistoryHelpExplainsAttributionLimits()
     {
         MainWindow window;
@@ -160,14 +235,16 @@ private slots:
         QVERIFY(action);
         bool seen = false;
         QTimer::singleShot(0, &window, [&] {
-            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            if (!dialog)
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            auto *content = dialog ? dialog->findChild<QTextBrowser *>(QStringLiteral("helpContent")) : nullptr;
+            if (!content)
                 return;
-            seen = dialog->text().contains(QStringLiteral("systemd-resolved")) &&
-                   dialog->text().contains(QStringLiteral("TCP is matched by connection")) &&
-                   dialog->text().contains(QStringLiteral("Unknown")) &&
-                   dialog->text().contains(QStringLiteral("Install or update privileged helpers")) &&
-                   dialog->text().contains(QStringLiteral("separately authorized"));
+            const QString text = content->toPlainText();
+            seen = text.contains(QStringLiteral("systemd-resolved")) &&
+                   text.contains(QStringLiteral("TCP is matched by connection")) &&
+                   text.contains(QStringLiteral("Unknown")) &&
+                   text.contains(QStringLiteral("separately authorized")) &&
+                   text.contains(QStringLiteral("Encrypted DNS"));
             dialog->accept();
         });
         action->trigger();
@@ -348,17 +425,82 @@ private slots:
         QVERIFY(action);
         bool seen = false;
         QTimer::singleShot(0, &window, [&] {
-            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            if (!dialog)
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            auto *content = dialog ? dialog->findChild<QTextBrowser *>(QStringLiteral("helpContent")) : nullptr;
+            if (!content)
                 return;
-            seen = dialog->text().contains(QStringLiteral("eBPF")) &&
-                   dialog->text().contains(QStringLiteral("one administrator authorization")) &&
-                   dialog->text().contains(QStringLiteral("Packet contents are never read")) &&
-                   dialog->text().contains(QStringLiteral("Kernel (no process)"));
+            const QString text = content->toPlainText();
+            seen = text.contains(QStringLiteral("eBPF")) &&
+                   text.contains(QStringLiteral("one administrator authorization")) &&
+                   text.contains(QStringLiteral("Packet contents are never read")) &&
+                   text.contains(QStringLiteral("Kernel (no process)")) &&
+                   text.contains(QStringLiteral("ping"));
             dialog->accept();
         });
         action->trigger();
         QVERIFY(seen);
+    }
+
+    void helpNavigationAndActivity()
+    {
+        MainWindow window;
+        auto *action = window.findChild<QAction *>(QStringLiteral("helpContents"));
+        QVERIFY(action);
+        QCOMPARE(action->shortcut(), QKeySequence(QKeySequence::HelpContents));
+        bool seen = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            auto *navigation = dialog ? dialog->findChild<QListWidget *>(QStringLiteral("helpNavigation")) : nullptr;
+            auto *content = dialog ? dialog->findChild<QTextBrowser *>(QStringLiteral("helpContent")) : nullptr;
+            if (!navigation || !content)
+                return;
+            const bool startsAtOverview = content->toPlainText().contains(QStringLiteral("Getting started"));
+            navigation->setFocus();
+            QTest::keyClick(navigation, Qt::Key_Down);
+            const bool connections = content->toPlainText().contains(QStringLiteral("ICMP is not part"));
+            QTest::keyClick(navigation, Qt::Key_Down);
+            const QString text = content->toPlainText();
+            seen = startsAtOverview && connections &&
+                   text.contains(QStringLiteral("five seconds")) &&
+                   text.contains(QStringLiteral("UDP, ICMP and ICMPv6")) &&
+                   text.contains(QStringLiteral("not connections")) &&
+                   text.contains(QStringLiteral("4096")) &&
+                   text.contains(QStringLiteral("case-sensitive")) &&
+                   text.contains(QStringLiteral("Unknown owners"));
+            dialog->accept();
+        });
+        action->trigger();
+        QVERIFY(seen);
+    }
+
+    void helpDirectTopicsAndAboutVersion()
+    {
+        MainWindow window;
+        const QString oldVersion = QCoreApplication::applicationVersion();
+        QCoreApplication::setApplicationVersion(QStringLiteral("9.8.7"));
+        const QList<QPair<QString, QString>> entries{
+            {QStringLiteral("connectionsHelp"), QStringLiteral("ICMP is not part")},
+            {QStringLiteral("activityHelp"), QStringLiteral("five seconds")},
+            {QStringLiteral("aboutHelp"), QStringLiteral("version 9.8.7")},
+        };
+        bool allSeen = true;
+        for (const auto &entry : entries) {
+            auto *action = window.findChild<QAction *>(entry.first);
+            if (!action) {
+                allSeen = false;
+                continue;
+            }
+            QTimer::singleShot(0, &window, [&] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                auto *content = dialog ? dialog->findChild<QTextBrowser *>(QStringLiteral("helpContent")) : nullptr;
+                allSeen = allSeen && content && content->toPlainText().contains(entry.second);
+                if (dialog)
+                    dialog->accept();
+            });
+            action->trigger();
+        }
+        QCoreApplication::setApplicationVersion(oldVersion);
+        QVERIFY(allSeen);
     }
 
     void processBandwidthMonitorsLiveTraffic()

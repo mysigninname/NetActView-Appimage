@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(NetactViewQt VERSION 0.3.2 LANGUAGES C CXX)
+project(NetactViewQt VERSION 0.3.3 LANGUAGES C CXX)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/version.txt" "${PROJECT_VERSION}\n")
 
 include(GNUInstallDirs)
@@ -30,16 +30,18 @@ set(NETACTVIEW_DNS_CAPTURE_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns
 set(NETACTVIEW_OLD_DNS_CAPTURE_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-capture")
 set(NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-dns-attribution")
 set(NETACTVIEW_BANDWIDTH_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-bandwidth")
+set(NETACTVIEW_ACTIVITY_PATH "${CMAKE_INSTALL_FULL_LIBEXECDIR}/netactview-activity")
 set(NETACTVIEW_POLKIT_ACTIONS_DIR "/usr/share/polkit-1/actions" CACHE PATH "System polkit action directory")
 set(NETACTVIEW_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.inspect.policy")
 set(NETACTVIEW_DNS_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-capture.policy")
 set(NETACTVIEW_BANDWIDTH_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.bandwidth.policy")
+set(NETACTVIEW_ACTIVITY_POLICY_PATH "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.activity.policy")
 set(NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH
     "${NETACTVIEW_POLKIT_ACTIONS_DIR}/org.netactview.dns-attribution.policy")
 foreach(path NETACTVIEW_HELPER_PATH NETACTVIEW_POLICY_PATH NETACTVIEW_DNS_CAPTURE_PATH NETACTVIEW_DNS_POLICY_PATH
              NETACTVIEW_OLD_DNS_CAPTURE_PATH NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH
              NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH NETACTVIEW_BANDWIDTH_PATH
-             NETACTVIEW_BANDWIDTH_POLICY_PATH)
+             NETACTVIEW_BANDWIDTH_POLICY_PATH NETACTVIEW_ACTIVITY_PATH NETACTVIEW_ACTIVITY_POLICY_PATH)
     if(NOT "${${path}}" MATCHES "^/[a-zA-Z0-9_./-]+$" OR "${${path}}" MATCHES "(^|/)\\.\\.(/|$)")
         message(FATAL_ERROR "Unsafe installation path: ${${path}}")
     endif()
@@ -53,13 +55,16 @@ configure_file(helper/dns_policy.h.in dns_policy.h @ONLY)
 configure_file(data/org.netactview.bandwidth.policy.in org.netactview.bandwidth.policy @ONLY)
 file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.bandwidth.policy" NETACTVIEW_BANDWIDTH_POLICY_XML)
 configure_file(helper/bandwidth_policy.h.in bandwidth_policy.h @ONLY)
+configure_file(data/org.netactview.activity.policy.in org.netactview.activity.policy @ONLY)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.activity.policy" NETACTVIEW_ACTIVITY_POLICY_XML)
+configure_file(helper/activity_policy.h.in activity_policy.h @ONLY)
 
 add_library(netactview_backend STATIC
     legacy/src/filter.c legacy/src/net.c legacy/src/process.c legacy/src/utils.c)
 target_include_directories(netactview_backend PUBLIC legacy/src)
 target_link_libraries(netactview_backend PUBLIC PkgConfig::GLIB PkgConfig::GTOP)
 
-add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp src/registration.cpp)
+add_executable(netactview-qt src/main.cpp src/mainwindow.cpp src/helpdialog.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp src/registration.cpp)
 set_target_properties(netactview-qt PROPERTIES AUTOMOC ON)
 target_compile_features(netactview-qt PRIVATE cxx_std_17)
 target_compile_definitions(netactview-qt PRIVATE
@@ -69,6 +74,8 @@ target_compile_definitions(netactview-qt PRIVATE
     NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
     NETACTVIEW_BANDWIDTH_PATH="${NETACTVIEW_BANDWIDTH_PATH}"
     NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}"
+    NETACTVIEW_ACTIVITY_PATH="${NETACTVIEW_ACTIVITY_PATH}"
+    NETACTVIEW_ACTIVITY_POLICY_PATH="${NETACTVIEW_ACTIVITY_POLICY_PATH}"
     NETACTVIEW_VERSION="${PROJECT_VERSION}"
     NETACTVIEW_LOCALE_DIR="${CMAKE_INSTALL_FULL_DATADIR}/locale")
 add_dependencies(netactview-qt translations)
@@ -104,6 +111,30 @@ target_link_directories(netactview-bandwidth PRIVATE ${LIBBPF_STATIC_LIBRARY_DIR
 target_link_libraries(netactview-bandwidth PRIVATE ${LIBBPF_STATIC_LIBRARIES})
 target_link_options(netactview-bandwidth PRIVATE -static-pie -Wl,-z,noexecstack)
 
+set(ACTIVITY_BPF_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/activity.bpf.o")
+set(ACTIVITY_BPF_HEADER "${CMAKE_CURRENT_BINARY_DIR}/activity_blob.h")
+add_custom_command(OUTPUT "${ACTIVITY_BPF_OBJECT}"
+    COMMAND "${CLANG_EXECUTABLE}" -O2 -g -target bpf "-I/usr/include/${CMAKE_LIBRARY_ARCHITECTURE}" -c
+            "${CMAKE_CURRENT_SOURCE_DIR}/helper/activity.bpf.c" -o "${ACTIVITY_BPF_OBJECT}"
+    DEPENDS helper/activity.bpf.c helper/activity_event.h VERBATIM)
+add_custom_command(OUTPUT "${ACTIVITY_BPF_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-bpf.py"
+            "${ACTIVITY_BPF_OBJECT}" "${ACTIVITY_BPF_HEADER}" activityBpfObject
+    DEPENDS "${ACTIVITY_BPF_OBJECT}" tools/embed-bpf.py VERBATIM)
+add_executable(netactview-activity helper/activity.cpp helper/activity_tracker.cpp "${ACTIVITY_BPF_HEADER}")
+target_compile_features(netactview-activity PRIVATE cxx_std_17)
+target_include_directories(netactview-activity PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" ${LIBBPF_INCLUDE_DIRS})
+target_compile_options(netactview-activity PRIVATE -fstack-protector-strong ${LIBBPF_CFLAGS_OTHER})
+target_link_directories(netactview-activity PRIVATE ${LIBBPF_STATIC_LIBRARY_DIRS})
+target_link_libraries(netactview-activity PRIVATE ${LIBBPF_STATIC_LIBRARIES})
+target_link_options(netactview-activity PRIVATE -static-pie -Wl,-z,noexecstack)
+
+set(DNS_ACTIVITY_HELPER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/netactview_activity_helper.h")
+add_custom_command(OUTPUT "${DNS_ACTIVITY_HELPER_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-helper.py"
+            "$<TARGET_FILE:netactview-activity>" "${DNS_ACTIVITY_HELPER_HEADER}" netactviewActivityHelper
+    DEPENDS netactview-activity tools/embed-helper.py VERBATIM)
+
 set(DNS_BANDWIDTH_HELPER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/netactview_bandwidth_helper.h")
 add_custom_command(OUTPUT "${DNS_BANDWIDTH_HELPER_HEADER}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-helper.py"
@@ -130,6 +161,8 @@ target_compile_definitions(netactview-dns-history PRIVATE
     NETACTVIEW_CONNECTION_POLICY_PATH="${NETACTVIEW_POLICY_PATH}"
     NETACTVIEW_BANDWIDTH_PATH="${NETACTVIEW_BANDWIDTH_PATH}"
     NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}"
+    NETACTVIEW_ACTIVITY_PATH="${NETACTVIEW_ACTIVITY_PATH}"
+    NETACTVIEW_ACTIVITY_POLICY_PATH="${NETACTVIEW_ACTIVITY_POLICY_PATH}"
     NETACTVIEW_OLD_DNS_CAPTURE_PATH="${NETACTVIEW_OLD_DNS_CAPTURE_PATH}"
     NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH="${NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH}"
     NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH="${NETACTVIEW_OLD_DNS_ATTRIBUTION_POLICY_PATH}")
@@ -149,7 +182,8 @@ add_custom_command(OUTPUT "${DNS_BPF_HEADER}"
     DEPENDS "${DNS_BPF_OBJECT}" tools/embed-bpf.py
     VERBATIM)
 target_sources(netactview-dns-history PRIVATE "${DNS_BPF_HEADER}")
-target_sources(netactview-dns-history PRIVATE "${DNS_CONNECTION_HELPER_HEADER}" "${DNS_BANDWIDTH_HELPER_HEADER}")
+target_sources(netactview-dns-history PRIVATE "${DNS_CONNECTION_HELPER_HEADER}" "${DNS_BANDWIDTH_HELPER_HEADER}"
+    "${DNS_ACTIVITY_HELPER_HEADER}")
 target_include_directories(netactview-dns-history PRIVATE ${LIBBPF_INCLUDE_DIRS})
 target_link_directories(netactview-dns-history PRIVATE ${LIBBPF_STATIC_LIBRARY_DIRS})
 target_compile_options(netactview-dns-history PRIVATE ${LIBBPF_CFLAGS_OTHER})
@@ -158,6 +192,9 @@ if(NETACTVIEW_INSTALL_HELPER)
     install(TARGETS netactview-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
     install(TARGETS netactview-dns-history RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
     install(TARGETS netactview-bandwidth RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(TARGETS netactview-activity RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.activity.policy"
+            DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.bandwidth.policy"
             DESTINATION "${NETACTVIEW_POLKIT_ACTIONS_DIR}")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.netactview.inspect.policy"
@@ -172,6 +209,10 @@ install(FILES legacy/data/netactview.png DESTINATION ${CMAKE_INSTALL_DATADIR}/ic
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(activity-tracker-test tests/activity_tracker_test.cpp helper/activity_tracker.cpp)
+    target_compile_features(activity-tracker-test PRIVATE cxx_std_17)
+    target_include_directories(activity-tracker-test PRIVATE helper)
+    add_test(NAME activity-tracker COMMAND activity-tracker-test)
     add_executable(dns-message-test tests/dns_message_test.cpp src/dns_message.cpp)
     target_compile_features(dns-message-test PRIVATE cxx_std_17)
     target_include_directories(dns-message-test PRIVATE src)
@@ -201,7 +242,7 @@ if(BUILD_TESTING)
     add_test(NAME version COMMAND netactview-qt --version)
     set_tests_properties(version PROPERTIES PASS_REGULAR_EXPRESSION "Net Activity Viewer ${PROJECT_VERSION}")
     find_package(Qt6 6.2 REQUIRED COMPONENTS Test)
-    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp src/registration.cpp)
+    add_executable(qt-ui-test tests/qt_ui.cpp src/mainwindow.cpp src/helpdialog.cpp src/bandwidth.cpp src/csv.cpp src/theme.cpp src/installer.cpp src/registration.cpp)
     set_target_properties(qt-ui-test PROPERTIES AUTOMOC ON)
     target_compile_features(qt-ui-test PRIVATE cxx_std_17)
     target_compile_definitions(qt-ui-test PRIVATE
@@ -210,7 +251,9 @@ if(BUILD_TESTING)
         NETACTVIEW_DNS_CAPTURE_PATH="${NETACTVIEW_DNS_CAPTURE_PATH}"
         NETACTVIEW_DNS_POLICY_PATH="${NETACTVIEW_DNS_POLICY_PATH}"
         NETACTVIEW_BANDWIDTH_PATH="${NETACTVIEW_BANDWIDTH_PATH}"
-        NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}")
+        NETACTVIEW_BANDWIDTH_POLICY_PATH="${NETACTVIEW_BANDWIDTH_POLICY_PATH}"
+        NETACTVIEW_ACTIVITY_PATH="${NETACTVIEW_ACTIVITY_PATH}"
+        NETACTVIEW_ACTIVITY_POLICY_PATH="${NETACTVIEW_ACTIVITY_POLICY_PATH}")
     target_include_directories(qt-ui-test PRIVATE src)
     target_link_libraries(qt-ui-test PRIVATE netactview_backend Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Test Qt6::DBus)
     find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
@@ -237,6 +280,9 @@ if(BUILD_TESTING)
         add_test(NAME bandwidth-helper
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bandwidth_helper_test.py
                          $<TARGET_FILE:netactview-bandwidth>)
+        add_test(NAME activity-helper
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/activity_helper_test.py
+                         $<TARGET_FILE:netactview-activity>)
         add_test(NAME third-party-updater
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/update_third_party_test.py)
     endif()

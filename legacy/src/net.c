@@ -122,7 +122,7 @@ static const char *net_service_get(int protocol, int port)
 
 
 static GHashTable *get_open_sockets_for_processes (Process **processes, unsigned int *nprocesses,
-                                                    NetReadReport *report)
+                                                    NetReadReport *report, GHashTable *wanted)
 {
 	GHashTable *open_sockets_hash;
 	unsigned int i;
@@ -140,15 +140,22 @@ static GHashTable *get_open_sockets_for_processes (Process **processes, unsigned
 		int process_error = 0;
 		nsockets = process_get_socket_inodes_report(process->pid, &sockets, &error);
 		process_error = error != 0;
-		if (nsockets > 0)
+		gboolean relevant = FALSE;
+		for (j=0; j<nsockets; j++)
+			if (g_hash_table_contains(wanted, (gpointer)sockets[j]))
+			{
+				relevant = TRUE;
+				break;
+			}
+		if (relevant)
 		{
 			update_process_info_report(process, &error);
 			process_error = process_error || error != 0;
 			for (j=0; j<nsockets; j++)
-				g_hash_table_insert(open_sockets_hash, (gpointer)sockets[j], process);
-			
-			g_free(sockets);
+				if (g_hash_table_contains(wanted, (gpointer)sockets[j]))
+					g_hash_table_insert(open_sockets_hash, (gpointer)sockets[j], process);
 		}
+		g_free(sockets);
 		if (process_error && report != NULL)
 			report->inaccessible_processes++;
 	}
@@ -160,8 +167,7 @@ static GHashTable *get_open_sockets_for_processes (Process **processes, unsigned
 	(addr).s6_addr32[2]==0 && (addr).s6_addr32[3]==0)
 
 
-static void get_connections_from_kernel(int protocol, GArray *connections, GHashTable *open_sockets_hash,
-                                        NetReadReport *report)
+static void get_connections_from_kernel(int protocol, GArray *connections, NetReadReport *report)
 {
 	char buffer[8192];
 	FILE *f;
@@ -177,7 +183,6 @@ static void get_connections_from_kernel(int protocol, GArray *connections, GHash
 		while (fgets(buffer, sizeof(buffer), f) != NULL)
 		{
 			NetConnection net_line = {};
-			Process *process = NULL;
 			unsigned long rxq = 0, txq = 0, time_len = 0, retr = 0;
 			unsigned long inode = 0;
 			int num = 0, d = -1, uid = 0, timeout = 0;
@@ -251,19 +256,6 @@ static void get_connections_from_kernel(int protocol, GArray *connections, GHash
 			net_line.localport = local_port;
 			net_line.remoteport = rem_port;
 			net_line.state = state;
-			
-			if (inode > 0)
-			{
-				process = (Process*)g_hash_table_lookup(open_sockets_hash, (gpointer)inode);
-				if (process != NULL)
-				{
-					net_line.pid = process->pid;
-					net_line.programpid = process->pid;
-					net_line.programname = (process->name!=NULL) ? g_strdup(process->name) : NULL;
-					net_line.programcommand = (process->commandline!=NULL) ? 
-						g_strdup(process->commandline) : NULL;
-				}
-			}
 			
 			g_array_append_val(connections, net_line);
 		}
@@ -367,19 +359,40 @@ unsigned int get_net_connections_report(NetConnection **connections, NetReadRepo
 	unsigned int nr_connections = 0, nr_processes = 0;
 	GArray *aconnections;
 	GHashTable *open_sockets_hash = NULL;
+	GHashTable *wanted = NULL;
 	Process *processes = NULL;
 	g_assert(*connections == NULL);
 	*connections = NULL;
 	
 	if (report != NULL)
 		memset(report, 0, sizeof(*report));
-	open_sockets_hash = get_open_sockets_for_processes(&processes, &nr_processes, report);
-	
 	aconnections = g_array_sized_new(FALSE, TRUE, sizeof(NetConnection), 16);
-	get_connections_from_kernel(NC_PROTOCOL_TCP, aconnections, open_sockets_hash, report);
-	get_connections_from_kernel(NC_PROTOCOL_TCP6, aconnections, open_sockets_hash, report);
-	get_connections_from_kernel(NC_PROTOCOL_UDP, aconnections, open_sockets_hash, report);
-	get_connections_from_kernel(NC_PROTOCOL_UDP6, aconnections, open_sockets_hash, report);
+	/* Read sockets first, then resolve details only for processes owning a displayed socket. */
+	wanted = g_hash_table_new(NULL, NULL);
+	get_connections_from_kernel(NC_PROTOCOL_TCP, aconnections, report);
+	get_connections_from_kernel(NC_PROTOCOL_TCP6, aconnections, report);
+	get_connections_from_kernel(NC_PROTOCOL_UDP, aconnections, report);
+	get_connections_from_kernel(NC_PROTOCOL_UDP6, aconnections, report);
+	for (unsigned int i = 0; i < aconnections->len; i++)
+	{
+		NetConnection *connection = &g_array_index(aconnections, NetConnection, i);
+		if (connection->inode)
+			g_hash_table_add(wanted, (gpointer)connection->inode);
+	}
+	open_sockets_hash = get_open_sockets_for_processes(&processes, &nr_processes, report, wanted);
+	for (unsigned int i = 0; i < aconnections->len; i++)
+	{
+		NetConnection *connection = &g_array_index(aconnections, NetConnection, i);
+		Process *process = g_hash_table_lookup(open_sockets_hash, (gpointer)connection->inode);
+		if (process != NULL)
+		{
+			connection->pid = process->pid;
+			connection->programpid = process->pid;
+			connection->programname = g_strdup(process->name);
+			connection->programcommand = g_strdup(process->commandline);
+		}
+	}
+	g_hash_table_destroy(wanted);
 
 	nr_connections = aconnections->len;
 	*connections = (nr_connections > 0) ? (NetConnection*)aconnections->data : NULL;

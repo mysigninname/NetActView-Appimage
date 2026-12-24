@@ -5,6 +5,8 @@
 #include "netactview_connection_helper.h"
 #include "bandwidth_policy.h"
 #include "netactview_bandwidth_helper.h"
+#include "activity_policy.h"
+#include "netactview_activity_helper.h"
 #else
 #include "policy.h"
 #endif
@@ -175,6 +177,13 @@ void installAllHelpers()
     });
     installFile(NETACTVIEW_BANDWIDTH_POLICY_PATH, 0644, [](int output) {
         writeAll(output, bandwidthPolicy, sizeof bandwidthPolicy - 1);
+    });
+    installFile(NETACTVIEW_ACTIVITY_PATH, 0755, [](int output) {
+        writeAll(output, reinterpret_cast<const char *>(netactviewActivityHelper),
+                 netactviewActivityHelperSize);
+    });
+    installFile(NETACTVIEW_ACTIVITY_POLICY_PATH, 0644, [](int output) {
+        writeAll(output, activityPolicy, sizeof activityPolicy - 1);
     });
     removeInstalledFile(NETACTVIEW_OLD_DNS_CAPTURE_PATH);
     removeInstalledFile(NETACTVIEW_OLD_DNS_ATTRIBUTION_PATH);

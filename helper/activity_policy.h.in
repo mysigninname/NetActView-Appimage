@@ -1,0 +1,2 @@
+#pragma once
+static const char activityPolicy[] = R"POLICY(@NETACTVIEW_ACTIVITY_POLICY_XML@)POLICY";

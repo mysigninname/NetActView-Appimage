@@ -2,6 +2,7 @@
 #include "mainwindow.h"
 #include "bandwidth.h"
 #include "csv.h"
+#include "helpdialog.h"
 #include "installer.h"
 #include "registration.h"
 #include "theme.h"
@@ -21,6 +22,7 @@
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
+#include <QGroupBox>
 #include <QHeaderView>
 #include <QPushButton>
 #include <QTabWidget>
@@ -51,6 +53,7 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QToolBar>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QtConcurrentRun>
@@ -120,6 +123,52 @@ private:
     Filter *expression = nullptr;
     bool caseSensitive = false;
     bool showUnestablished = true;
+};
+
+class ActivityFilter : public QSortFilterProxyModel
+{
+public:
+    using QSortFilterProxyModel::QSortFilterProxyModel;
+    void setOptions(const QStringList &selected, const QString &text)
+    {
+        protocols = selected;
+        excluded.clear();
+        QString name;
+        bool escaped = false;
+        auto addName = [this, &name] {
+            const QString trimmed = name.trimmed();
+            if (!trimmed.isEmpty()) excluded.insert(trimmed);
+            name.clear();
+        };
+        for (QChar ch : text) {
+            if (escaped) {
+                name += ch;
+                escaped = false;
+            } else if (ch == QLatin1Char('\\')) {
+                escaped = true;
+            } else if (ch == QLatin1Char(',')) {
+                addName();
+            } else {
+                name += ch;
+            }
+        }
+        if (escaped) name += QLatin1Char('\\');
+        addName();
+        invalidateFilter();
+    }
+
+protected:
+    bool filterAcceptsRow(int row, const QModelIndex &parent) const override
+    {
+        const QString value = sourceModel()->index(row, 1, parent).data().toString();
+        const QModelIndex process = sourceModel()->index(row, 3, parent);
+        return protocols.contains(value) &&
+               (!process.data(Qt::UserRole).toBool() || !excluded.contains(process.data().toString()));
+    }
+
+private:
+    QStringList protocols;
+    QSet<QString> excluded;
 };
 
 ConnectionSnapshot collectConnections()
@@ -332,6 +381,10 @@ MainWindow::MainWindow()
       bandwidthStart(new QPushButton(tr("Start monitoring"), this)),
       bandwidthGroup(new QCheckBox(tr("Group by program"), this)),
       bandwidthStatus(new QLabel(tr("Monitoring stopped."), this)),
+      activityMonitor(new QProcess(this)), activityModel(new QStandardItemModel(this)),
+      activityProxy(new ActivityFilter(this)), activityTable(new QTableView(this)),
+      activityProtocols(new QToolButton(this)), activityExclusions(new QLineEdit(this)),
+      activityStart(new QPushButton(tr("Start monitoring"), this)), activityStatus(new QLabel(this)),
       theme(new ThemeManager(this)),
       helperAction(nullptr), dnsAction(nullptr), autoRefreshAction(nullptr),
       closedAction(nullptr), unestablishedAction(nullptr), colorsAction(nullptr),
@@ -374,6 +427,95 @@ MainWindow::MainWindow()
     layout->addWidget(filter);
     layout->addWidget(filterWarning);
     layout->addWidget(table);
+    auto *activityGroup = new QGroupBox(tr("Brief activity alerts"), connections);
+    auto *activityLayout = new QVBoxLayout(activityGroup);
+    auto *activityControls = new QHBoxLayout;
+    activityStart->setObjectName(QStringLiteral("activityStart"));
+    activityStart->setCheckable(true);
+    activityMonitor->setObjectName(QStringLiteral("activityMonitor"));
+    activityProtocols->setObjectName(QStringLiteral("activityProtocols"));
+    activityProtocols->setText(tr("Protocols"));
+    activityProtocols->setPopupMode(QToolButton::InstantPopup);
+    auto *activityProtocolMenu = new QMenu(activityProtocols);
+    for (const QString &protocol : {QStringLiteral("TCP"), QStringLiteral("UDP"),
+                                    QStringLiteral("ICMP"), QStringLiteral("ICMPv6")}) {
+        QAction *action = activityProtocolMenu->addAction(protocol);
+        action->setObjectName(QStringLiteral("activityProtocol") + protocol);
+        action->setData(protocol);
+        action->setCheckable(true);
+        action->setChecked(true);
+    }
+    activityProtocols->setMenu(activityProtocolMenu);
+    activityExclusions->setObjectName(QStringLiteral("activityExclusions"));
+    activityExclusions->setPlaceholderText(tr("Exclude process names (comma-separated)"));
+    activityExclusions->setMaxLength(1024);
+    activityExclusions->setToolTip(tr("Exact, case-sensitive kernel process names (up to 15 bytes). "
+                                      "Escape commas and backslashes with a backslash. "
+                                      "Unknown processes cannot be excluded."));
+    auto *clearActivity = new QPushButton(tr("Clear"), activityGroup);
+    clearActivity->setObjectName(QStringLiteral("activityClear"));
+    activityControls->addWidget(activityStart);
+    activityControls->addWidget(activityProtocols);
+    activityControls->addWidget(activityExclusions, 1);
+    activityControls->addWidget(clearActivity);
+    activityLayout->addLayout(activityControls);
+    activityStatus->setObjectName(QStringLiteral("activityStatus"));
+    activityStatus->setWordWrap(true);
+    activityLayout->addWidget(activityStatus);
+    activityModel->setHorizontalHeaderLabels({tr("Received at"), tr("Protocol"), tr("Activity"), tr("Process"),
+                                               tr("PID"), tr("Local"), tr("Remote"), tr("Duration")});
+    activityProxy->setSourceModel(activityModel);
+    activityTable->setModel(activityProxy);
+    activityTable->setObjectName(QStringLiteral("activityTable"));
+    activityTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    activityTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    activityTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    activityTable->horizontalHeader()->setStretchLastSection(true);
+    activityTable->setMinimumHeight(140);
+    activityLayout->addWidget(activityTable);
+    layout->addWidget(activityGroup);
+    connect(activityStart, &QPushButton::toggled, this, [this](bool enabled) {
+        if (enabled) startActivity(); else stopActivity();
+        updateActivityControls();
+    });
+    auto filterActivity = [this] {
+        QStringList selected;
+        for (const QAction *action : activityProtocols->menu()->actions())
+            if (action->isChecked()) selected << action->data().toString();
+        static_cast<ActivityFilter *>(activityProxy)->setOptions(selected, activityExclusions->text());
+        updateActivityControls();
+    };
+    for (QAction *action : activityProtocolMenu->actions())
+        connect(action, &QAction::toggled, this, filterActivity);
+    connect(activityExclusions, &QLineEdit::textChanged, this, filterActivity);
+    filterActivity();
+    connect(clearActivity, &QPushButton::clicked, this, [this] {
+        activityModel->removeRows(0, activityModel->rowCount());
+        activityHistoryTruncated = false;
+        if (!activityStart->isChecked()) {
+            activityHookWarning.clear();
+            activityLossWarning.clear();
+        }
+        updateActivityControls();
+    });
+    connect(activityMonitor, &QProcess::readyReadStandardOutput, this, &MainWindow::readActivity);
+    connect(activityMonitor, &QProcess::readyReadStandardError, this, [this] {
+        const QString message = QString::fromLocal8Bit(activityMonitor->readAllStandardError()).trimmed();
+        if (!message.isEmpty()) activityError = message.right(2048);
+    });
+    connect(activityMonitor, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (activityStart->isChecked() && !stoppingActivity && error != QProcess::Crashed)
+            activityFailed(tr("Activity monitor error: %1").arg(activityMonitor->errorString()));
+    });
+    connect(activityMonitor, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int, QProcess::ExitStatus) {
+        if (activityStart->isChecked() && !stoppingActivity)
+            activityFailed(activityError.isEmpty() ? tr("Authorization was cancelled or monitoring stopped.")
+                                                   : activityError);
+    });
+    activityAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) &&
+                        trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false);
+    updateActivityControls();
     tabs->addTab(connections, tr("Connections"));
 
     dnsModel->setHorizontalHeaderLabels({
@@ -655,65 +797,27 @@ MainWindow::MainWindow()
         });
     }
     auto *help = menuBar()->addMenu(tr("&Help"));
+    auto *contents = help->addAction(tr("Contents"));
+    contents->setObjectName(QStringLiteral("helpContents"));
+    contents->setShortcut(QKeySequence::HelpContents);
+    connect(contents, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::Overview); });
+    help->addSeparator();
+    auto *connectionsHelp = help->addAction(tr("Connections"));
+    connectionsHelp->setObjectName(QStringLiteral("connectionsHelp"));
+    connect(connectionsHelp, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::Connections); });
+    auto *activityHelp = help->addAction(tr("Brief activity alerts"));
+    activityHelp->setObjectName(QStringLiteral("activityHelp"));
+    connect(activityHelp, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::Activity); });
     auto *dnsHelp = help->addAction(tr("DNS History"));
     dnsHelp->setObjectName(QStringLiteral("dnsHistoryHelp"));
-    connect(dnsHelp, &QAction::triggered, this, [this] {
-        QMessageBox::information(this, tr("DNS History help"),
-            tr("DNS History records plaintext UDP and TCP DNS traffic on port 53 on the "
-               "selected interface. Select the loopback interface to see queries to a local "
-               "DNS stub. Encrypted DNS traffic cannot be decoded by this feature.\n\n"
-               "Optional eBPF process attribution observes outgoing UDP port 53 packets and "
-               "TCP port 53 socket ownership across "
-               "interfaces in the local network namespace. Enable it before starting capture; "
-               "it is covered by the same administrator authorization. Its transient events are matched only against rows from the selected "
-               "interface. UDP is matched by query; TCP is matched by connection and timing. "
-               "It only labels a row when a unique match is observed; otherwise "
-               "Process and PID remain Unknown. "
-               "An optional startup socket snapshot covers existing TCP sockets when supported. "
-               "Midstream TCP capture requires a complete DNS message at a packet boundary. "
-               "Kernel BTF and tracing support are required; "
-               "on containerized systems the PID may be from the host PID namespace. "
-               "Even when attribution is available, a shared resolver such as systemd-resolved "
-               "may appear instead of the original application. Short-lived sockets and encrypted "
-               "DNS can also limit visibility. Uncertain results must not be guessed.\n\n"
-               "Use Edit > Install or update privileged helpers to set up Connections details, "
-               "DNS capture, optional attribution and Process Bandwidth with one installation authorization. "
-               "Starting DNS capture requires one authorization; Connections details are "
-               "separately authorized. History is held in memory and is only "
-               "saved if you explicitly export it."));
-    });
+    connect(dnsHelp, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::Dns); });
     auto *bandwidthHelp = help->addAction(tr("Process Bandwidth"));
     bandwidthHelp->setObjectName(QStringLiteral("bandwidthHelp"));
-    connect(bandwidthHelp, &QAction::triggered, this, [this] {
-        QMessageBox::information(this, tr("Process Bandwidth help"),
-            tr("Process Bandwidth shows which programs are sending and receiving data. The kernel "
-               "counts the bytes of every TCP, UDP and other socket packet (including IP headers and "
-               "retransmissions) with eBPF. It records which process uses each socket when it "
-               "connects, sends, receives or closes, and which processes own the sockets already "
-               "open when monitoring starts, so even programs that exit within a second are named. "
-               "Sent and Received are the rates over the last second. Totals and idle processes are "
-               "kept, including across restarts, until you press Clear.\n\n"
-               "Select one interface or all active non-loopback interfaces, then press Start "
-               "monitoring. Starting requires one administrator authorization and Linux 5.15 or "
-               "later. The helper runs as your user and keeps only the capability needed to read "
-               "the kernel counters. Packet contents are never read. It stops when you press Stop "
-               "or close NetactView.\n\n"
-               "Packets the kernel sends for a connection after its program has closed it, such as "
-               "acknowledgements and resets, are shown under the program that last used that "
-               "connection. Traffic of sockets that belong to no program, such as kernel WireGuard "
-               "tunnels or resets for unknown connections, is shown as Kernel (no process). Traffic "
-               "of processes in containers with their own network "
-               "is shown on the interface \"container\". Process names come from each program's "
-               "command line, so they may be paths or names chosen by the program.\n\n"
-               "Expand a row to see the remote addresses it exchanged data with; connections to "
-               "the same address on different ports are combined. Group by program combines "
-               "processes with the same program name and user. The Traffic bar compares each "
-               "row's total with the busiest row (received solid, sent light) and shows its share "
-               "of all traffic.\n\n"
-               "Use Edit > Install or update privileged helpers to install the bandwidth helper "
-               "together with the other helpers. Data is held in memory and is only saved if you "
-               "explicitly export it."));
-    });
+    connect(bandwidthHelp, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::Bandwidth); });
+    help->addSeparator();
+    auto *about = help->addAction(tr("About"));
+    about->setObjectName(QStringLiteral("aboutHelp"));
+    connect(about, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::About); });
     connect(helper, &QProcess::readyReadStandardOutput, this, &MainWindow::readHelper);
     helperTimeout->setSingleShot(true);
     connect(helperTimeout, &QTimer::timeout, this, [this] {
@@ -790,6 +894,12 @@ MainWindow::MainWindow()
         interval->setCurrentIndex(intervalIndex);
     savePath = settings.value(QStringLiteral("file/savePath")).toString();
     bandwidthGroup->setChecked(settings.value(QStringLiteral("bandwidth/groupByProgram"), false).toBool());
+    activityExclusions->setText(settings.value(QStringLiteral("activity/exclusions")).toString());
+    if (settings.contains(QStringLiteral("activity/protocols"))) {
+        const QStringList protocols = settings.value(QStringLiteral("activity/protocols")).toStringList();
+        for (QAction *action : activityProtocols->menu()->actions())
+            action->setChecked(protocols.contains(action->data().toString()));
+    }
     timer->setInterval(interval->currentData().toInt());
     autoRefreshAction->setChecked(settings.value(QStringLiteral("refresh/enabled"), true).toBool());
     if (settings.status() != QSettings::NoError) {
@@ -811,6 +921,7 @@ MainWindow::~MainWindow()
     stopHelper();
     stopDnsCapture();
     stopBandwidth();
+    stopActivity();
     watcher.waitForFinished();
     nactv_net_free();
 }
@@ -823,6 +934,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
         bandwidthStart->setChecked(false);
     }
     stopBandwidth();
+    {
+        const QSignalBlocker blocker(activityStart);
+        activityStart->setChecked(false);
+    }
+    stopActivity();
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
     settings.setValue(QStringLiteral("window/columns"), table->horizontalHeader()->saveState());
@@ -839,6 +955,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
     settings.setValue(QStringLiteral("refresh/enabled"), autoRefreshAction->isChecked());
     settings.setValue(QStringLiteral("file/savePath"), savePath);
     settings.setValue(QStringLiteral("bandwidth/groupByProgram"), bandwidthGroup->isChecked());
+    settings.setValue(QStringLiteral("activity/exclusions"), activityExclusions->text());
+    QStringList activityProtocolNames;
+    for (const QAction *action : activityProtocols->menu()->actions())
+        if (action->isChecked()) activityProtocolNames << action->data().toString();
+    settings.setValue(QStringLiteral("activity/protocols"), activityProtocolNames);
     settings.sync();
     if (settings.status() != QSettings::NoError)
         QMessageBox::warning(this, tr("Settings error"), tr("Could not save application settings."));
@@ -1198,9 +1319,8 @@ void MainWindow::installHelpers()
         return;
     }
     if (QMessageBox::question(this, tr("Install or update privileged helpers"),
-            tr("Install or update the Connections helper, the DNS History helper (including "
-               "optional eBPF process attribution) and the Process Bandwidth helper as root?\n\n"
-               "Connections process details, DNS capture and bandwidth monitoring each require "
+            tr("Install or update the Connections, activity, DNS History and Process Bandwidth helpers as root?\n\n"
+               "Connections process details, brief activity, DNS capture and bandwidth monitoring each require "
                "separate authorization when used. Only proceed if you trust this AppImage."))
         != QMessageBox::Yes)
         return;
@@ -1223,15 +1343,19 @@ void MainWindow::installHelpers()
             trustedFile(QString::fromUtf8(NETACTVIEW_HELPER_PATH), true) &&
             trustedFile(QString::fromUtf8(NETACTVIEW_POLICY_PATH), false) &&
             trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH), true) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false)) {
+            trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false) &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) &&
+            trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false)) {
             dnsCaptureAvailable = true;
             bandwidthAvailable = true;
+            activityAvailable = true;
             updateDnsControls();
             updateBandwidthControls();
+            updateActivityControls();
             if (!bandwidthStart->isChecked())
                 bandwidthStatus->setText(tr("Monitoring stopped."));
             QMessageBox::information(this, tr("Helpers installed"),
-                                     tr("Installation complete. DNS capture, bandwidth monitoring and "
+                                     tr("Installation complete. DNS capture, activity and bandwidth monitoring and "
                                         "Connections process details are authorized separately when started."));
         } else {
             QMessageBox::warning(this, tr("Helper installation failed"),
@@ -1485,6 +1609,204 @@ void MainWindow::exportTable(QSortFilterProxyModel *source, const QString &title
     out.flush();
     if (out.status() != QTextStream::Ok || !file.commit())
         QMessageBox::critical(this, tr("Export failed"), file.errorString());
+}
+
+void MainWindow::startActivity()
+{
+    if (QMessageBox::question(this, tr("Start brief activity monitoring"),
+            tr("Monitor TCP connection lifetimes and UDP and ICMP socket activity in this network "
+               "namespace, including activity from other users? The helper reads addresses, ports "
+               "and process names, but not packet contents. Records remain in memory. "
+               "Starting requires separate administrator authorization."))
+        != QMessageBox::Yes) {
+        const QSignalBlocker blocker(activityStart);
+        activityStart->setChecked(false);
+        return;
+    }
+    if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
+        activityFailed(tr("A trusted /usr/bin/pkexec is required."));
+        return;
+    }
+    const QString path = QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH);
+    if (!trustedFile(path, true) ||
+        !trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false)) {
+        activityAvailable = false;
+        activityFailed(tr("The activity helper or policy is missing or untrusted. "
+                          "Use Edit > Install or update privileged helpers."));
+        return;
+    }
+    activityReady = false;
+    activityError.clear();
+    activityOutput.clear();
+    activityMonitor->start(QStringLiteral("/usr/bin/pkexec"), {path, QStringLiteral("--monitor")});
+}
+
+void MainWindow::stopActivity()
+{
+    stoppingActivity = true;
+    if (activityMonitor->state() != QProcess::NotRunning) {
+        activityMonitor->closeWriteChannel();
+        if (!activityMonitor->waitForFinished(1000)) {
+            activityMonitor->kill();
+            activityMonitor->waitForFinished(1000);
+            activityLossWarning = tr("The helper did not stop cleanly; alerts may be incomplete.");
+        }
+        readActivity();
+        if (!activityOutput.isEmpty())
+            activityLossWarning = tr("Some buffered activity was not processed; alerts may be incomplete.");
+    }
+    activityReady = false;
+    activityOutput.clear();
+    stoppingActivity = false;
+    updateActivityControls();
+}
+
+void MainWindow::activityFailed(const QString &message)
+{
+    qWarning().noquote() << tr("Activity monitoring failed: %1").arg(message);
+    activityReady = false;
+    activityOutput.clear();
+    {
+        const QSignalBlocker blocker(activityStart);
+        activityStart->setChecked(false);
+    }
+    if (!stoppingActivity)
+        stopActivity();
+    activityStatus->setText(tr("Monitoring stopped: %1").arg(message.left(2048)));
+    QMessageBox::warning(this, tr("Activity monitoring failed"), message);
+}
+
+void MainWindow::updateActivityControls()
+{
+    const bool running = activityStart->isChecked() || activityMonitor->state() != QProcess::NotRunning;
+    activityStart->setEnabled(running || activityAvailable);
+    activityStart->setText(running ? tr("Stop monitoring") : tr("Start monitoring"));
+    QString state = running ? (activityReady ? tr("Monitoring") : tr("Waiting for authorization"))
+                            : activityAvailable ? tr("Monitoring stopped")
+                                                : tr("Use Edit > Install or update privileged helpers");
+    state += tr(". %1 matching activity alerts in memory.").arg(activityProxy->rowCount());
+    if (!activityHookWarning.isEmpty()) state += QLatin1Char(' ') + activityHookWarning;
+    if (!activityLossWarning.isEmpty()) state += QLatin1Char(' ') + activityLossWarning;
+    if (activityHistoryTruncated) state += QLatin1Char(' ') + tr("Oldest records are discarded.");
+    activityStatus->setText(state);
+}
+
+void MainWindow::readActivity()
+{
+    if ((!activityStart->isChecked() && !stoppingActivity) || (stoppingActivity && !activityReady)) {
+        activityMonitor->readAllStandardOutput();
+        return;
+    }
+    activityOutput += activityMonitor->readAllStandardOutput();
+    if (activityOutput.size() > 4 * 1024 * 1024) {
+        activityFailed(tr("The activity helper returned too much data."));
+        return;
+    }
+    qsizetype offset = 0, newline;
+    int processed = 0;
+    while (processed < 256 && (newline = activityOutput.indexOf('\n', offset)) >= 0) {
+        if (newline - offset > 8192) {
+            activityFailed(tr("The activity helper returned an oversized record."));
+            return;
+        }
+        const QByteArray line = activityOutput.mid(offset, newline - offset);
+        offset = newline + 1;
+        ++processed;
+        QJsonParseError error{};
+        const QJsonDocument document = QJsonDocument::fromJson(line, &error);
+        if (error.error != QJsonParseError::NoError || !document.isObject()) {
+            activityFailed(tr("The activity helper returned invalid data."));
+            return;
+        }
+        const QJsonObject object = document.object();
+        const QString type = object.value(QStringLiteral("event")).toString();
+        if (type == QLatin1String("ready") && !activityReady) {
+            activityReady = true;
+            continue;
+        }
+        if (!activityReady) {
+            activityFailed(tr("The activity helper sent data before it was ready."));
+            return;
+        }
+        if (type == QLatin1String("warning")) {
+            const QString message = object.value(QStringLiteral("message")).toString().left(1024);
+            if (message.isEmpty()) {
+                activityFailed(tr("The activity helper returned an invalid warning."));
+                return;
+            }
+            activityHookWarning = tr("Some activity may be missing: %1").arg(message);
+            continue;
+        }
+        if (type == QLatin1String("loss")) {
+            const qint64 kernel = object.value(QStringLiteral("kernel")).toInteger(-1);
+            const qint64 pending = object.value(QStringLiteral("pending")).toInteger(-1);
+            if (kernel < 0 || pending < 0) {
+                activityFailed(tr("The activity helper returned invalid loss counters."));
+                return;
+            }
+            activityLossWarning = tr("Some events were lost (kernel: %1, pending: %2); alerts may be incomplete.")
+                                      .arg(kernel).arg(pending);
+            continue;
+        }
+        const QString protocol = object.value(QStringLiteral("protocol")).toString();
+        const QString direction = object.value(QStringLiteral("direction")).toString();
+        const QString name = object.value(QStringLiteral("process")).toString();
+        const QString local = object.value(QStringLiteral("local")).toString();
+        const QString remote = object.value(QStringLiteral("remote")).toString();
+        const qint64 pid = object.value(QStringLiteral("pid")).toInteger(-1);
+        const qint64 localPort = object.value(QStringLiteral("localPort")).toInteger(-1);
+        const qint64 remotePort = object.value(QStringLiteral("remotePort")).toInteger(-1);
+        const qint64 duration = object.value(QStringLiteral("durationNs")).toInteger(-1);
+        QHostAddress localAddress, remoteAddress;
+        const bool tcp = protocol == QLatin1String("TCP");
+        const bool validProtocol = tcp || protocol == QLatin1String("UDP") ||
+                                   protocol == QLatin1String("ICMP") || protocol == QLatin1String("ICMPv6");
+        if (type != QLatin1String("activity") || !validProtocol ||
+            (tcp ? direction != QLatin1String("connection") && direction != QLatin1String("attempt")
+                 : direction != QLatin1String("sent") && direction != QLatin1String("received")) ||
+            pid < 0 || pid > UINT32_MAX || name.size() > 64 || localPort < 0 || localPort > 65535 ||
+            remotePort < 0 || remotePort > 65535 || duration < 0 || duration > 5000000000LL ||
+            (!tcp && duration != 0) || !localAddress.setAddress(local) || !remoteAddress.setAddress(remote)) {
+            activityFailed(tr("The activity helper returned an invalid activity record."));
+            return;
+        }
+        auto endpoint = [](const QString &address, qint64 port) {
+            if (!port) return address;
+            return address.contains(QLatin1Char(':'))
+                       ? QStringLiteral("[%1]:%2").arg(address).arg(port)
+                       : QStringLiteral("%1:%2").arg(address).arg(port);
+        };
+        const bool known = pid > 0 && !name.isEmpty();
+        const QStringList values{QDateTime::currentDateTime().toString(Qt::ISODate),
+                                 protocol, tcp ? (direction == QLatin1String("connection")
+                                                      ? tr("Brief connection") : tr("Brief attempt")) :
+                                 direction == QLatin1String("sent") ? tr("Sent activity") : tr("Received activity"),
+                                 known ? name : tr("Unknown"), pid ? QString::number(pid) : tr("Unknown"),
+                                 endpoint(local, localPort), endpoint(remote, remotePort),
+                                 tcp ? tr("%1 ms").arg(duration / 1000000.0, 0, 'f', 1) : QString()};
+        QList<QStandardItem *> items;
+        for (const QString &value : values)
+            items << new QStandardItem(value);
+        items[3]->setData(known, Qt::UserRole);
+        activityModel->appendRow(items);
+        if (activityModel->rowCount() > 4096) {
+            activityModel->removeRow(0);
+            activityHistoryTruncated = true;
+        }
+    }
+    activityOutput.remove(0, offset);
+    if (activityOutput.size() > 8192 && !activityOutput.contains('\n')) {
+        activityFailed(tr("The activity helper returned an oversized record."));
+        return;
+    }
+    if (activityOutput.contains('\n') && !activityDrainScheduled) {
+        activityDrainScheduled = true;
+        QTimer::singleShot(0, this, [this] {
+            activityDrainScheduled = false;
+            readActivity();
+        });
+    }
+    updateActivityControls();
 }
 
 void MainWindow::startBandwidth()

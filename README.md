@@ -4,6 +4,22 @@ NetactView displays Linux TCP and UDP connections and associated process
 details. The Qt 6 application supports native Wayland and X11 without the
 legacy GNOME 2 or GTK dependencies.
 
+For an in-app guide, choose **Help > Contents** (F1). The Help menu also
+links directly to feature guides and an About page.
+
+## Contents
+
+- [Brief activity alerts](#brief-activity-alerts)
+- [AppImage](#appimage)
+- [Privileged helpers and process details](#privileged-helpers-and-optional-process-details)
+- [Process Bandwidth](#optional-process-bandwidth-monitoring)
+- [DNS History](#optional-dns-history-capture)
+- [Build and test](#build-and-test)
+- [Acknowledgements and third-party code](#acknowledgements-and-third-party-code)
+- [Legacy source](#legacy-source)
+
+## Overview
+
 The interface includes IPv4 and IPv6 monitoring, filtering and sorting,
 configurable columns, connection highlighting and closed-connection tracking,
 network byte totals and rates, clipboard copying, text and CSV export, and
@@ -11,6 +27,13 @@ persistent settings. Reverse DNS is opt-in. CSV fields that could be
 interpreted as spreadsheet formulas are prefixed with an apostrophe. Connection
 and process visibility depends on Linux permissions and namespaces. The GUI
 refuses to run as root.
+
+Connections reads periodic TCP and UDP socket snapshots, then looks up process
+details for matching socket owners. Sockets that open and close between
+refreshes may not appear, and a process may exit before its details can be
+read. ICMP is not included in this snapshot. The separately authorized
+**Brief activity alerts** monitor in Connections can observe activity between
+snapshots; see [Brief activity alerts](#brief-activity-alerts).
 
 Enable **Edit > Resolve host names** to perform reverse DNS lookups and show
 the Remote Host column. Lookups contact the configured resolver; the optional
@@ -55,7 +78,7 @@ their authors and contributors.
 | [Net Activity Viewer](https://netactview.sourceforge.net/) by Mihai Varzaru | The original application | Connections backend, filters and translations reused from `legacy/` | GPL-2.0-or-later |
 | [NetHogs](https://github.com/raboof/nethogs) | Process Bandwidth tab | Idea and output design inspiration; versions up to 0.2.9 bundled its library, 0.3.0 replaced it with an eBPF engine and no code remains | GPL-2.0 |
 | [dnspeep](https://github.com/jvns/dnspeep) by Julia Evans | DNS History tab (originally "DNS Peep") | Idea and design inspiration; no code copied | MIT |
-| [libbpf](https://github.com/libbpf/libbpf) | eBPF traffic counting in Process Bandwidth and process attribution in DNS History | Statically linked into `netactview-bandwidth` and `netactview-dns-history` | LGPL-2.1 OR BSD-2-Clause |
+| [libbpf](https://github.com/libbpf/libbpf) | eBPF monitoring and DNS process attribution | Statically linked into `netactview-activity`, `netactview-bandwidth` and `netactview-dns-history` | LGPL-2.1 OR BSD-2-Clause |
 | [Qt 6](https://www.qt.io/) | User interface, Wayland and X11 support | Dynamically linked and bundled in the AppImage | LGPL-3.0 |
 | [GLib](https://gitlab.gnome.org/GNOME/glib) and [libgtop](https://gitlab.gnome.org/GNOME/libgtop) | Legacy connection and process backend | Dynamically linked | LGPL-2.1-or-later / GPL-2.0-or-later |
 | [sharun](https://github.com/VHSgunzo/sharun) and [uruntime](https://github.com/VHSgunzo/uruntime) | AppImage packaging | Bundled launcher and runtime | MIT |
@@ -98,9 +121,9 @@ development packages, and the Qt 6 Wayland runtime plugin. On Ubuntu 24.04:
 sudo apt install build-essential cmake pkg-config gettext qt6-base-dev qt6-wayland libglib2.0-dev libgtop2-dev libgl1-mesa-dev
 ```
 
-The DNS History and Process Bandwidth helpers also require `clang`, `python3`,
-`libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile the embedded eBPF
-programs and static helpers.
+The DNS History, brief activity and Process Bandwidth helpers also require
+`clang`, `python3`, `libbpf-dev`, `libelf-dev`, and `zlib1g-dev` to compile
+the embedded eBPF programs and static helpers.
 
 ```sh
 sudo apt install clang python3 libbpf-dev libelf-dev zlib1g-dev
@@ -116,7 +139,41 @@ The live eBPF attribution test is opt-in and requires root plus kernel tracing
 support: run `NETACTVIEW_TEST_BPF=1 ctest --test-dir build --output-on-failure`.
 Live tests of the bandwidth helper (`NETACTVIEW_TEST_BANDWIDTH=1`) and DNS capture
 (`NETACTVIEW_TEST_CAPTURE=1`) also require root and should run in a disposable
-container.
+container. The activity helper's live test similarly requires root, eBPF tracing
+and an isolated network namespace: `NETACTVIEW_TEST_ACTIVITY=1 ctest --test-dir
+build -R activity-helper --output-on-failure`.
+
+## Brief activity alerts
+
+In Connections, install the privileged helpers, then start **Brief activity
+alerts**. It is off by default, uses its own administrator authorization and
+does not require Process Bandwidth. It monitors the application's network
+namespace, including other users' processes, and records addresses, ports and
+process names but not packet contents. Stopping or closing the application
+detaches the monitor. After attaching its eBPF programs, the helper runs as the
+invoking user and retains only CAP_BPF for reading its event-loss counter.
+
+TCP alerts include attempts and established connections whose observed
+lifetime is at most five seconds. Outgoing lifetimes start at SYN_SENT;
+accepted connections start when established. They end at TIME_WAIT or CLOSE,
+which may be later than an application closing its socket. Connections
+already established when monitoring starts, failed attempts not reaching
+SYN_SENT, and activity missed before a hook is attached cannot be reported.
+UDP, ICMP and ICMPv6 records represent successful socket send or receive
+operations, not connection lifetimes. They do not include automatic kernel
+traffic or packets that no process reads; one operation can produce multiple
+packets. Unsupported kernel hooks and dropped events are reported in the
+status and mean the list may be incomplete.
+
+Use the protocol menu and comma-separated exclusion list to filter alerts.
+Exclusions match the exact, case-sensitive kernel process name (which may be
+truncated to 15 bytes), not its full path; Unknown owners are never excluded.
+Escape a comma or backslash in a name with a backslash.
+Names and PIDs describe the process observed initiating or accepting TCP, or
+performing the UDP/ICMP operation, not necessarily every process that may later
+share a socket. The list retains at most 4096 records in memory, including
+filtered records, until cleared or the application exits; it is not saved.
+The displayed time is when NetactView received the record.
 
 ## AppImage
 
@@ -160,15 +217,42 @@ to check that TLS initializes without making a network request.
 ## Privileged helpers and optional process details
 
 Choose **Edit > Install or update privileged helpers...** and approve once to
-install or update the Connections helper, the DNS History helper (including
-optional eBPF attribution support), the Process Bandwidth helper and their
-polkit policies. Only
-proceed if you trust the AppImage. Files are installed root-owned under
+install or update the Connections helper, the brief activity helper, the DNS
+History helper (including optional eBPF attribution support), the Process
+Bandwidth helper and their polkit policies. Only proceed if you trust the
+AppImage. Files are installed root-owned under
 `/usr/local/libexec` and `/usr/share/polkit-1/actions`. A polkit authentication
 agent and `/usr/bin/pkexec` are required. The installer is temporarily copied
 to `/tmp` so polkit can access it even when the AppImage is mounted using FUSE;
 `/tmp` must allow executable files. Upgrading also removes the superseded
 standalone DNS capture and attribution helpers and the old attribution policy.
+
+Inspecting other users' Connections process details is a separate, optional
+feature. Choose **Edit > Authorize Connections process details...** to request
+authorization; disable it to terminate the helper. It can read other users'
+process names and command lines until disabled or the GUI exits. It returns
+socket-owner details and performs no writes or arbitrary commands. It is not
+setuid. This authorization is independent of DNS capture.
+
+For native builds, configure the final prefix before building and install the
+helpers and their policies as root in one operation:
+
+```sh
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DNETACTVIEW_INSTALL_HELPER=ON
+cmake --build build
+sudo cmake --install build
+```
+
+The helpers and policies must be root-owned and installed under root-owned,
+non-writable directories. The GUI and helpers must be built with the same
+installation prefix; changing the prefix only at install time is not supported.
+The policy directory defaults to `/usr/share/polkit-1/actions` and can be set
+at configure time using `NETACTVIEW_POLKIT_ACTIONS_DIR`.
+
+The helper has not undergone an independent security audit, and interactive
+authorization on KDE has not been verified. Cross-user access was tested with
+a temporary polkit rule in an isolated container, not with a real user
+authentication prompt.
 
 ## Optional Process Bandwidth monitoring
 
@@ -251,33 +335,6 @@ The Process column shows the Linux process name, not the worker thread name.
 An application subprocess or a shared resolver such as systemd-resolved can
 appear instead of the parent application. In PID namespaces, a reported PID
 may use the host PID namespace. Encrypted DNS is not visible.
-
-Inspecting other users' Connections process details is a separate, optional
-feature. Choose **Edit > Authorize Connections process details...** to request
-authorization; disable it to terminate the helper. It can read other users'
-process names and command lines until disabled or the GUI exits. It returns
-socket-owner details and performs no writes or arbitrary commands. It is not
-setuid. This authorization is independent of DNS capture.
-
-For native builds, configure the final prefix before building and install both
-helpers and their policies as root in one operation:
-
-```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr/local -DNETACTVIEW_INSTALL_HELPER=ON
-cmake --build build
-sudo cmake --install build
-```
-
-The helpers and policies must be root-owned and installed under root-owned,
-non-writable directories. The GUI and helpers must be built with the same
-installation prefix; changing the prefix only at install time is not supported.
-The policy directory defaults to `/usr/share/polkit-1/actions` and can be set
-at configure time using `NETACTVIEW_POLKIT_ACTIONS_DIR`.
-
-The helper has not undergone an independent security audit, and interactive
-authorization on KDE has not been verified. Cross-user access was tested with
-a temporary polkit rule in an isolated container, not with a real user
-authentication prompt.
 
 ## Legacy source
 

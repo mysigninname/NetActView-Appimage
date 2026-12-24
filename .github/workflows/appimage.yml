@@ -43,7 +43,8 @@ jobs:
           docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/tests/installer_test.sh:/test.sh:ro" \
             ubuntu:22.04 bash /test.sh /build/netactview-helper /build/org.netactview.inspect.policy \
               /build/netactview-dns-history /build/org.netactview.dns-capture.policy \
-              /build/netactview-bandwidth /build/org.netactview.bandwidth.policy
+              /build/netactview-bandwidth /build/org.netactview.bandwidth.policy \
+              /build/netactview-activity /build/org.netactview.activity.policy
       - name: Test without host Qt in a clean Ubuntu container
         env:
           IMAGE_NAME: ${{ steps.appimage.outputs.filename }}

@@ -31,6 +31,7 @@ class QPushButton;
 class QCheckBox;
 class QCloseEvent;
 class QMenu;
+class QToolButton;
 class QStandardItem;
 class ThemeManager;
 
@@ -122,6 +123,11 @@ private:
     void syncBandwidthModel();
     void exportBandwidth();
     void clearBandwidthData();
+    void startActivity();
+    void stopActivity();
+    void readActivity();
+    void activityFailed(const QString &message);
+    void updateActivityControls();
     QString userName(quint32 uid);
 
     QStandardItemModel *model;
@@ -164,6 +170,23 @@ private:
     bool bandwidthReady = false;
     bool bandwidthAvailable = false;
     bool stoppingBandwidth = false;
+    QProcess *activityMonitor;
+    QStandardItemModel *activityModel;
+    QSortFilterProxyModel *activityProxy;
+    QTableView *activityTable;
+    QToolButton *activityProtocols;
+    QLineEdit *activityExclusions;
+    QPushButton *activityStart;
+    QLabel *activityStatus;
+    QByteArray activityOutput;
+    QString activityError;
+    QString activityHookWarning;
+    QString activityLossWarning;
+    bool activityHistoryTruncated = false;
+    bool activityDrainScheduled = false;
+    bool activityAvailable = false;
+    bool activityReady = false;
+    bool stoppingActivity = false;
     ThemeManager *theme;
     QAction *helperAction;
     QAction *dnsAction;
