@@ -3,8 +3,8 @@
 <policyconfig>
   <vendor>Net Activity Viewer</vendor>
   <action id="org.netactview.dns-capture">
-    <description>Manage NetactView helpers and capture DNS traffic</description>
-    <message>Authentication is required to install NetactView helpers or capture DNS traffic on the selected interface</message>
+    <description>Manage NetactView helpers and start the authorized helper session</description>
+    <message>Authentication is required to install NetActView helpers and manage network and process monitoring for this application session</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

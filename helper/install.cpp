@@ -12,6 +12,7 @@
 #endif
 
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
 #include <string>
@@ -44,7 +45,7 @@ void checkDirectory(int fd, const std::string &path)
         throw std::runtime_error("Untrusted installation directory: " + path);
 }
 
-int openParent(const std::string &path)
+int openParent(const std::string &path, bool create = true)
 {
     if (path.empty() || path.front() != '/')
         throw std::runtime_error("Installation path must be absolute");
@@ -57,9 +58,13 @@ int openParent(const std::string &path)
             const std::string component = path.substr(position, slash - position);
             if (component.empty() || component == "." || component == "..")
                 throw std::runtime_error("Invalid installation path");
-            if (mkdirat(current, component.c_str(), 0755) < 0 && errno != EEXIST)
+            if (create && mkdirat(current, component.c_str(), 0755) < 0 && errno != EEXIST)
                 fail("Cannot create " + path.substr(0, slash));
             const int next = openat(current, component.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (!create && next < 0 && errno == ENOENT) {
+                close(current);
+                return -1;
+            }
             if (next < 0) fail("Cannot open " + path.substr(0, slash));
             close(current);
             current = next;
@@ -161,6 +166,85 @@ void installHelper()
 }
 
 #ifdef DNS_CAPTURE_BUILD
+namespace {
+int openInstalled(const std::string &path)
+{
+    const Descriptor parent(openParent(path, false));
+    if (parent.get() < 0) return -1;
+    const std::string name = path.substr(path.rfind('/') + 1);
+    const int fd = openat(parent.get(), name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 && errno != ENOENT && errno != ELOOP) fail("Cannot inspect " + path);
+    return fd;
+}
+
+bool matchesFile(const std::string &path, const char *expected, size_t length, mode_t mode = 0644)
+{
+    const Descriptor file(openInstalled(path));
+    if (file.get() < 0) return false;
+    struct stat st{};
+    if (fstat(file.get(), &st) < 0) fail("Cannot inspect " + path);
+    if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 07777) != mode ||
+        st.st_size < 0 || static_cast<size_t>(st.st_size) != length)
+        return false;
+    char buffer[65536];
+    size_t offset = 0;
+    while (offset < length) {
+        const size_t remaining = length - offset;
+        const ssize_t count = read(file.get(), buffer, remaining < sizeof buffer ? remaining : sizeof buffer);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) fail("Cannot read " + path);
+        if (!count || std::memcmp(buffer, expected + offset, static_cast<size_t>(count)) != 0)
+            return false;
+        offset += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+bool matchesSelf(const std::string &path)
+{
+    const Descriptor source(open("/proc/self/exe", O_RDONLY | O_CLOEXEC));
+    if (source.get() < 0) fail("Cannot read helper executable");
+    const Descriptor target(openInstalled(path));
+    if (target.get() < 0) return false;
+    struct stat a{}, b{};
+    if (fstat(source.get(), &a) < 0 || fstat(target.get(), &b) < 0) fail("Cannot inspect helper executable");
+    if (!S_ISREG(b.st_mode) || b.st_uid != 0 || (b.st_mode & 07777) != 0755 || a.st_size != b.st_size)
+        return false;
+    char left[65536], right[65536];
+    for (;;) {
+        ssize_t n;
+        do { n = read(source.get(), left, sizeof left); } while (n < 0 && errno == EINTR);
+        if (n < 0) fail("Cannot read helper executable");
+        if (!n) return true;
+        size_t offset = 0;
+        while (offset < static_cast<size_t>(n)) {
+            ssize_t count;
+            do { count = read(target.get(), right + offset, static_cast<size_t>(n) - offset); }
+            while (count < 0 && errno == EINTR);
+            if (count < 0) fail("Cannot read " + path);
+            if (!count) return false;
+            offset += static_cast<size_t>(count);
+        }
+        if (std::memcmp(left, right, static_cast<size_t>(n)) != 0) return false;
+    }
+}
+}
+
+bool installedHelpersMatch()
+{
+    return matchesSelf(NETACTVIEW_HELPER_PATH) &&
+        matchesFile(NETACTVIEW_POLICY_PATH, dnsCapturePolicy, sizeof dnsCapturePolicy - 1) &&
+        matchesFile(NETACTVIEW_CONNECTION_HELPER_PATH, reinterpret_cast<const char *>(netactviewConnectionHelper),
+                    netactviewConnectionHelperSize, 0755) &&
+        matchesFile(NETACTVIEW_CONNECTION_POLICY_PATH, helperPolicy, sizeof helperPolicy - 1) &&
+        matchesFile(NETACTVIEW_BANDWIDTH_PATH, reinterpret_cast<const char *>(netactviewBandwidthHelper),
+                    netactviewBandwidthHelperSize, 0755) &&
+        matchesFile(NETACTVIEW_BANDWIDTH_POLICY_PATH, bandwidthPolicy, sizeof bandwidthPolicy - 1) &&
+        matchesFile(NETACTVIEW_ACTIVITY_PATH, reinterpret_cast<const char *>(netactviewActivityHelper),
+                    netactviewActivityHelperSize, 0755) &&
+        matchesFile(NETACTVIEW_ACTIVITY_POLICY_PATH, activityPolicy, sizeof activityPolicy - 1);
+}
+
 void installAllHelpers()
 {
     installHelper();

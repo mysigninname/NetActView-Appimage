@@ -32,7 +32,7 @@ refuses to run as root.
 Connections reads periodic TCP and UDP socket snapshots, then looks up process
 details for matching socket owners. Sockets that open and close between
 refreshes may not appear, and a process may exit before its details can be
-read. ICMP is not included in this snapshot. The separately authorized
+read. ICMP is not included in this snapshot. The optional
 **Brief activity alerts** monitor in Connections can observe activity between
 snapshots; see [Brief activity alerts](#brief-activity-alerts).
 Right-click a Connections row and choose **Process details** to inspect live
@@ -150,8 +150,7 @@ build -R activity-helper --output-on-failure`.
 
 ## Brief activity alerts
 
-In Connections, install the privileged helpers, then start **Brief activity
-alerts**. It is off by default, uses its own administrator authorization and
+In Connections, start **Brief activity alerts**. It is off by default and
 does not require Process Bandwidth. It monitors the application's network
 namespace, including other users' processes, and records addresses, ports and
 process names but not packet contents. Stopping or closing the application
@@ -169,6 +168,16 @@ operations, not connection lifetimes. They do not include automatic kernel
 traffic or packets that no process reads; one operation can produce multiple
 packets. Unsupported kernel hooks and dropped events are reported in the
 status and mean the list may be incomplete.
+
+Right-click a Connections or activity row and choose **Investigate connection
+attempts** to trace the selected process for up to 60 seconds. This captures
+syscall timestamps and stacks for `connect()` calls; it requires `/usr/bin/strace`
+and a process owned by the logged-in user. Only threads present when tracing
+starts are targeted, not new threads or child processes. A stack can identify a caller and
+show that a timer callback or event dispatch was active, but cannot reliably
+identify the exact timer or reconstruct the user action that scheduled it.
+Tracing starts only when requested and cannot recover earlier calls. Output is
+temporary and may contain local paths and addresses.
 
 Use the protocol menu and comma-separated exclusion list to filter alerts.
 Alerts appear newest first. **Group by process** keeps each process's alerts
@@ -189,9 +198,9 @@ is stopped, starting, active, or reporting incomplete data.
 
 ## Security overview
 
-In **Connections**, press **Start security monitoring** to authorize a separate
-activity-helper session. It is off at startup and does not require brief
-activity monitoring. Outbound events come from TCP SYN_SENT starts and successful
+In **Connections**, press **Start security monitoring** to start this opt-in
+monitor using the shared privileged session. It is off at startup and does not
+require brief activity monitoring. Outbound events come from TCP SYN_SENT starts and successful
 UDP sends, not inferred snapshot directions. This includes long-lived TCP
 connections and refused TCP attempts reaching SYN_SENT, but not attempts failing
 before that state. Only public remote addresses produce outbound alerts.
@@ -268,11 +277,23 @@ to check that TLS initializes without making a network request.
 
 ## Privileged helpers and optional process details
 
-Choose **Edit > Install or update privileged helpers...** and approve once to
-install or update the Connections helper, the brief activity helper, the DNS
-History helper (including optional eBPF attribution support), the Process
-Bandwidth helper and their polkit policies. Only proceed if you trust the
-AppImage. Files are installed root-owned under
+In the AppImage, open **Edit** to check the helper installation status. The
+menu reports whether files are missing or untrusted, match the bundled helpers
+and policies, or need updating. If the check cannot run, status is unavailable.
+The check does not require administrator authorization.
+
+Choose **Edit > Install or update privileged helpers...** to install or update
+the Connections helper, the brief activity helper, the DNS History helper
+(including optional eBPF attribution support), the Process Bandwidth helper and
+their polkit policies. This starts or reuses one restricted privileged session. The first
+privileged feature started can also create the session and install/update these
+files when needed, provided the DNS History session launcher is trusted. If it
+is missing or untrusted, use this action to stage the bundled installer. Later
+privileged features reuse the same authorization. If the session is already
+active, this action refreshes the files without another authorization. The
+broker accepts only fixed NetActView helper operations and
+stops when the application closes. Only proceed if you trust the AppImage.
+Files are installed root-owned under
 `/usr/local/libexec` and `/usr/share/polkit-1/actions`. A polkit authentication
 agent and `/usr/bin/pkexec` are required. The installer is temporarily copied
 to `/tmp` so polkit can access it even when the AppImage is mounted using FUSE;
@@ -280,11 +301,11 @@ to `/tmp` so polkit can access it even when the AppImage is mounted using FUSE;
 standalone DNS capture and attribution helpers and the old attribution policy.
 
 Inspecting other users' Connections process details is a separate, optional
-feature. Choose **Edit > Authorize Connections process details...** to request
-authorization; disable it to terminate the helper. It can read other users'
+feature. Choose **Edit > Authorize Connections process details...** to start it;
+disable it to terminate that helper. It can read other users'
 process names and command lines until disabled or the GUI exits. It returns
 socket-owner details and performs no writes or arbitrary commands. It is not
-setuid. This authorization is independent of DNS capture.
+setuid. The feature shares the application-session broker authorization.
 
 For native builds, configure the final prefix before building and install the
 helpers and their policies as root in one operation:
@@ -344,9 +365,8 @@ Idle processes and totals are kept, including across restarts, until you press
 **Clear**. Right-click to copy rows or a column, and use **Export** to save CSV
 or text (remote addresses are exported as extra rows).
 
-Starting requires one administrator authorization through the separate
-`org.netactview.bandwidth` polkit action, and Linux 5.15 or later with kernel
-BTF (`/sys/kernel/btf/vmlinux`) and the unified cgroup v2 hierarchy (the default
+Starting requires an active NetActView privileged session, Linux 5.15 or later with kernel BTF
+(`/sys/kernel/btf/vmlinux`) and the unified cgroup v2 hierarchy (the default
 on current distributions). The `netactview-bandwidth` helper statically links
 libbpf. After loading its eBPF programs, it switches to your user account and
 keeps only `CAP_BPF`, which is needed to read the kernel counters. It also
@@ -362,9 +382,9 @@ size and the number of rows.
 
 ## Optional DNS History capture
 
-Starting capture in the **DNS History** tab is always opt-in and requests
-administrator authorization for that session. If enabled, eBPF process
-attribution shares that same authorization. Only the selected interface is
+Starting capture in the **DNS History** tab is always opt-in and requires an
+active NetActView privileged session. If enabled, eBPF process
+attribution uses that session too. Only the selected interface is
 captured; the helper permanently drops root, groups and capabilities before
 processing packets. Select the loopback interface to observe queries to a
 local DNS stub.

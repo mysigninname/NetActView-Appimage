@@ -6,6 +6,7 @@
 #include "security_event.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
@@ -16,12 +17,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <memory>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <string>
+#include <sstream>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <vector>
 
@@ -35,6 +42,186 @@ struct Config {
 static_assert(sizeof(Config) == 24);
 
 int outputFd = -1;
+bool sendLine(const std::string &line);
+
+bool investigate(pid_t pid, uid_t uid, const std::string &expectedStart)
+{
+    if (pid <= 1 || pid == getpid()) {
+        std::fputs("Invalid process identifier.\n", stderr);
+        return false;
+    }
+    const int pidFd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+    if (pidFd < 0) {
+        std::fprintf(stderr, "Cannot pin the selected process identity: %s\n", std::strerror(errno));
+        return false;
+    }
+    const std::string proc = "/proc/" + std::to_string(pid);
+    struct stat processStat{};
+    if (stat(proc.c_str(), &processStat) != 0 || processStat.st_uid != uid) {
+        close(pidFd);
+        std::fputs("The selected process is not owned by the invoking user or no longer exists.\n", stderr);
+        return false;
+    }
+    const int procStat = open((proc + "/stat").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (procStat < 0) {
+        close(pidFd);
+        std::fputs("Cannot verify the selected process identity.\n", stderr);
+        return false;
+    }
+    char statBuffer[4096];
+    const ssize_t statLength = read(procStat, statBuffer, sizeof statBuffer - 1);
+    close(procStat);
+    if (statLength <= 0) {
+        close(pidFd);
+        std::fputs("Cannot read the selected process identity.\n", stderr);
+        return false;
+    }
+    statBuffer[statLength] = '\0';
+    const std::string statLine(statBuffer, static_cast<size_t>(statLength));
+    const size_t commandEnd = statLine.rfind(')');
+    std::istringstream fields(commandEnd == std::string::npos ? std::string() : statLine.substr(commandEnd + 1));
+    std::string field, startTime;
+    for (int index = 0; index <= 19 && fields >> field; ++index)
+        if (index == 19) startTime = field;
+    if (startTime.empty() || startTime != expectedStart) {
+        close(pidFd);
+        std::fputs("The selected process exited or its PID was reused; select the process again.\n", stderr);
+        return false;
+    }
+    const char *tracer = "/usr/bin/strace";
+    struct stat tracerStat{};
+    if (stat(tracer, &tracerStat) != 0 || !S_ISREG(tracerStat.st_mode) ||
+        tracerStat.st_uid != 0 || (tracerStat.st_mode & (S_IWGRP | S_IWOTH)) ||
+        !(tracerStat.st_mode & S_IXUSR)) {
+        close(pidFd);
+        std::fputs("A trusted /usr/bin/strace is required for connection investigation.\n", stderr);
+        return false;
+    }
+    // -p PID alone misses existing worker threads; -f would also trace child processes.
+    std::string threads = std::to_string(pid);
+    DIR *tasks = opendir((proc + "/task").c_str());
+    if (!tasks) {
+        close(pidFd);
+        std::fputs("Cannot enumerate the selected process's threads.\n", stderr);
+        return false;
+    }
+    while (const auto *task = readdir(tasks)) {
+        const std::string tid = task->d_name;
+        if (tid.front() == '.' || tid == std::to_string(pid)) continue;
+        struct stat threadStat{};
+        if (fstatat(dirfd(tasks), task->d_name, &threadStat, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISDIR(threadStat.st_mode) && threadStat.st_uid == uid)
+            threads += "," + tid;
+        if (threads.size() > 65536) break;
+    }
+    closedir(tasks);
+    pollfd identity{pidFd, POLLIN, 0};
+    if (threads.size() > 65536 || poll(&identity, 1, 0) != 0) {
+        close(pidFd);
+        std::fputs("The selected process exited or has too many threads to investigate.\n", stderr);
+        return false;
+    }
+    int pipeFds[2];
+    if (pipe2(pipeFds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        close(pidFd);
+        std::fprintf(stderr, "Cannot create tracer output pipe: %s\n", std::strerror(errno));
+        return false;
+    }
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child < 0) {
+        close(pidFd);
+        close(pipeFds[0]);
+        close(pipeFds[1]);
+        std::fprintf(stderr, "Cannot start strace: %s\n", std::strerror(errno));
+        return false;
+    }
+    if (child == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent || poll(&identity, 1, 0) != 0)
+            _exit(126);
+        close(pidFd);
+        close(pipeFds[0]);
+        const int flags = fcntl(pipeFds[1], F_GETFL);
+        if (flags >= 0) fcntl(pipeFds[1], F_SETFL, flags & ~O_NONBLOCK);
+        if (dup2(pipeFds[1], STDOUT_FILENO) < 0 || dup2(pipeFds[1], STDERR_FILENO) < 0)
+            _exit(126);
+        close(pipeFds[1]);
+        execl(tracer, tracer, "-tt", "-T", "-s", "256", "-k",
+              "-e", "trace=connect", "-p", threads.c_str(), static_cast<char *>(nullptr));
+        std::fprintf(stderr, "Cannot execute strace: %s\n", std::strerror(errno));
+        _exit(127);
+    }
+    close(pidFd);
+    close(pipeFds[1]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    bool done = !sendLine("{\"event\":\"ready\",\"durationSeconds\":60}");
+    if (done) kill(child, SIGINT);
+    size_t total = 0;
+    char buffer[2048];
+    while (!done) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            sendLine("{\"event\":\"notice\",\"message\":\"Investigation stopped after 60 seconds.\"}");
+            kill(child, SIGINT);
+            break;
+        }
+        pollfd fds[]{{STDIN_FILENO, POLLIN | POLLHUP | POLLERR, 0},
+                     {pipeFds[0], POLLIN | POLLHUP | POLLERR, 0}};
+        const int result = poll(fds, 2, static_cast<int>(std::min<int64_t>(remaining, 1000)));
+        if (result < 0 && errno != EINTR) {
+            kill(child, SIGINT);
+            break;
+        }
+        if (fds[0].revents) {
+            char input[256];
+            const ssize_t count = read(STDIN_FILENO, input, sizeof input);
+            if (count == 0 || (count < 0 && errno != EINTR && errno != EAGAIN)) {
+                kill(child, SIGINT);
+                break;
+            }
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            for (;;) {
+                const ssize_t count = read(pipeFds[0], buffer, sizeof buffer);
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0) {
+                    kill(child, SIGINT);
+                    done = true;
+                    break;
+                }
+                if (!count) {
+                    done = true;
+                    break;
+                }
+                total += static_cast<size_t>(count);
+                if (total > 2 * 1024 * 1024) {
+                    sendLine("{\"event\":\"notice\",\"message\":\"Investigation stopped at the 2 MiB output limit.\"}");
+                    kill(child, SIGINT);
+                    done = true;
+                    break;
+                }
+                if (!sendLine("{\"event\":\"trace\",\"text\":" +
+                              bandwidth_json::string(std::string(buffer, static_cast<size_t>(count)).c_str(),
+                                                     static_cast<int>(count) * 6 + 1) + "}")) {
+                    kill(child, SIGINT);
+                    done = true;
+                    break;
+                }
+            }
+        }
+    }
+    close(pipeFds[0]);
+    int status = 0;
+    pid_t result;
+    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+    if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::fputs("strace failed or was interrupted. Check the trace output for details.\n", stderr);
+        return false;
+    }
+    return sendLine("{\"event\":\"finished\"}");
+}
 
 bool sendLine(const std::string &line)
 {
@@ -254,12 +441,13 @@ int main(int argc, char **argv)
         std::fputs("Activity monitoring must be started by pkexec.\n", stderr);
         return 1;
     }
-    if (argc != 2 || (std::strcmp(argv[1], "--monitor") != 0 &&
-                      std::strcmp(argv[1], "--monitor-security") != 0)) {
-        std::fputs("Usage: netactview-activity --monitor|--monitor-security\n", stderr);
+    const bool investigateMode = argc == 4 && std::strcmp(argv[1], "--investigate") == 0;
+    if (!investigateMode && (argc != 2 || (std::strcmp(argv[1], "--monitor") != 0 &&
+                      std::strcmp(argv[1], "--monitor-security") != 0))) {
+        std::fputs("Usage: netactview-activity --monitor|--monitor-security|--investigate PID START_TIME\n", stderr);
         return 1;
     }
-    const bool securityMode = std::strcmp(argv[1], "--monitor-security") == 0;
+    const bool securityMode = !investigateMode && std::strcmp(argv[1], "--monitor-security") == 0;
     char *end = nullptr;
     errno = 0;
     const char *invoker = std::getenv("PKEXEC_UID");
@@ -272,6 +460,23 @@ int main(int argc, char **argv)
     if (!account || account->pw_uid != uid) {
         std::fputs("Cannot determine invoking user.\n", stderr);
         return 1;
+    }
+    pid_t targetPid = 0;
+    std::string targetStart;
+    if (investigateMode) {
+        char *pidEnd = nullptr;
+        errno = 0;
+        const unsigned long value = std::strtoul(argv[2], &pidEnd, 10);
+        if (errno || pidEnd == argv[2] || *pidEnd || value <= 1 || value > INT_MAX) {
+            std::fputs("Invalid process identifier.\n", stderr);
+            return 1;
+        }
+        targetPid = static_cast<pid_t>(value);
+        if (std::strlen(argv[3]) > 32 || std::strspn(argv[3], "0123456789") != std::strlen(argv[3])) {
+            std::fputs("Invalid process start time.\n", stderr);
+            return 1;
+        }
+        targetStart = argv[3];
     }
     const gid_t gid = account->pw_gid;
     struct stat input{}, output{};
@@ -289,6 +494,8 @@ int main(int argc, char **argv)
         std::fputs("Cannot configure monitor output.\n", stderr);
         return 1;
     }
+    if (investigateMode)
+        return investigate(targetPid, static_cast<uid_t>(uid), targetStart) ? 0 : 1;
     Monitor monitor(securityMode);
     std::string error;
     if (!monitor.open(error)) {

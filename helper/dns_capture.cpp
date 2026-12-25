@@ -19,6 +19,10 @@
 #include <poll.h>
 #include <pwd.h>
 #include <set>
+#include <map>
+#include <vector>
+#include <signal.h>
+#include <sys/wait.h>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -28,6 +32,364 @@
 
 void installHelper();
 void installAllHelpers();
+bool installedHelpersMatch();
+
+namespace {
+bool sendLine(const std::string &line);
+std::string jsonString(const std::string &text);
+
+std::string *sessionOutputQueue = nullptr;
+bool sessionOutputOverflow = false;
+
+std::string base64(const char *data, size_t length)
+{
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    result.reserve(((length + 2) / 3) * 4);
+    for (size_t i = 0; i < length; i += 3) {
+        const unsigned a = static_cast<unsigned char>(data[i]);
+        const unsigned b = i + 1 < length ? static_cast<unsigned char>(data[i + 1]) : 0;
+        const unsigned c = i + 2 < length ? static_cast<unsigned char>(data[i + 2]) : 0;
+        result += alphabet[a >> 2];
+        result += alphabet[((a & 3) << 4) | (b >> 4)];
+        result += i + 1 < length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        result += i + 2 < length ? alphabet[c & 63] : '=';
+    }
+    return result;
+}
+
+bool sessionSend(const std::string &line)
+{
+    if (!sessionOutputQueue || sessionOutputQueue->size() + line.size() + 1 > 16 * 1024 * 1024) {
+        sessionOutputOverflow = true;
+        return false;
+    }
+    *sessionOutputQueue += line;
+    sessionOutputQueue->push_back('\n');
+    return true;
+}
+
+struct SessionChild {
+    pid_t pid = -1;
+    pid_t processGroup = -1;
+    int input = -1;
+    int output = -1;
+    int error = -1;
+    bool connections;
+};
+
+bool validToken(const std::string &text)
+{
+    return !text.empty() && text.front() != '0' && text.size() <= 9 &&
+        text.find_first_not_of("0123456789") == std::string::npos;
+}
+
+bool decodeBase64(const std::string &text, std::string &decoded)
+{
+    if (text.size() > 65536 || text.size() % 4) return false;
+    auto digit = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    decoded.clear();
+    for (size_t i = 0; i < text.size(); i += 4) {
+        const int a = digit(text[i]), b = digit(text[i + 1]);
+        const int c = text[i + 2] == '=' ? 0 : digit(text[i + 2]);
+        const int d = text[i + 3] == '=' ? 0 : digit(text[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0 ||
+            (text[i + 2] == '=' && text[i + 3] != '=') ||
+            (i + 4 != text.size() && (text[i + 2] == '=' || text[i + 3] == '=')))
+            return false;
+        decoded += static_cast<char>((a << 2) | (b >> 4));
+        if (text[i + 2] != '=') decoded += static_cast<char>((b << 4) | (c >> 2));
+        if (text[i + 3] != '=') decoded += static_cast<char>((c << 6) | d);
+    }
+    return true;
+}
+
+bool interfaceName(const std::string &text)
+{
+    return !text.empty() && text.size() < IF_NAMESIZE &&
+        text.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") ==
+            std::string::npos;
+}
+
+std::vector<std::string> childCommand(const std::vector<std::string> &fields)
+{
+    if (fields.size() < 3) return {};
+    const std::string &kind = fields[2];
+    std::vector<std::string> result;
+    auto command = [&](const char *path) { result.emplace_back(path); };
+    if (kind == "connections" && fields.size() == 3) {
+        command(NETACTVIEW_CONNECTION_HELPER_PATH);
+    } else if (kind == "activity" && fields.size() == 4 &&
+               (fields[3] == "--monitor" || fields[3] == "--monitor-security")) {
+        command(NETACTVIEW_ACTIVITY_PATH);
+        result.push_back(fields[3]);
+    } else if (kind == "bandwidth" && fields.size() == 4 && fields[3] == "--monitor-all") {
+        command(NETACTVIEW_BANDWIDTH_PATH);
+        result.push_back(fields[3]);
+    } else if (kind == "bandwidth" && fields.size() == 5 && fields[3] == "--monitor" &&
+               interfaceName(fields[4])) {
+        command(NETACTVIEW_BANDWIDTH_PATH);
+        result.push_back(fields[3]);
+        result.push_back(fields[4]);
+    } else if (kind == "dns" && (fields.size() == 5 || fields.size() == 6) &&
+               fields[3] == "--capture" && interfaceName(fields[4]) &&
+               (fields.size() == 5 || fields[5] == "--with-attribution")) {
+        command(NETACTVIEW_HELPER_PATH);
+        result.insert(result.end(), fields.begin() + 3, fields.end());
+    } else if (kind == "investigate" && fields.size() == 6 && fields[3] == "--investigate" &&
+               validToken(fields[4]) && !fields[5].empty() && fields[5].size() <= 32 &&
+               fields[5].find_first_not_of("0123456789") == std::string::npos) {
+        command(NETACTVIEW_ACTIVITY_PATH);
+        result.insert(result.end(), fields.begin() + 3, fields.end());
+    } else {
+        return {};
+    }
+    return result;
+}
+
+bool spawnChild(const std::vector<std::string> &fields, std::map<std::string, SessionChild> &children)
+{
+    if (fields.size() < 3 || !validToken(fields[1]) || children.size() >= 16 ||
+        children.count(fields[1])) return false;
+    const auto command = childCommand(fields);
+    if (command.empty()) return false;
+    int in[2]{-1, -1}, out[2]{-1, -1}, err[2]{-1, -1};
+    if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC) ||
+        fcntl(in[1], F_SETFL, O_NONBLOCK) || fcntl(out[0], F_SETFL, O_NONBLOCK) ||
+        fcntl(err[0], F_SETFL, O_NONBLOCK)) {
+        for (int fd : {in[0], in[1], out[0], out[1], err[0], err[1]})
+            if (fd >= 0) close(fd);
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        for (int fd : {in[0], in[1], out[0], out[1], err[0], err[1]}) close(fd);
+        return false;
+    }
+    if (pid == 0) {
+        if (setpgid(0, 0) != 0 || dup2(in[0], STDIN_FILENO) < 0 ||
+            dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0)
+            _exit(126);
+        for (int fd : {in[0], in[1], out[0], out[1], err[0], err[1]}) close(fd);
+        std::vector<char *> argv;
+        for (const auto &arg : command) argv.push_back(const_cast<char *>(arg.c_str()));
+        argv.push_back(nullptr);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    close(in[0]);
+    close(out[1]);
+    close(err[1]);
+    children.emplace(fields[1], SessionChild{pid, pid, in[1], out[0], err[0], fields[2] == "connections"});
+    return sessionSend("{\"id\":" + fields[1] + ",\"event\":\"started\"}");
+}
+
+void drainStream(const std::string &id, int &fd, const char *name)
+{
+    char buffer[8192];
+    for (;;) {
+        const ssize_t count = read(fd, buffer, sizeof buffer);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (count <= 0) {
+            close(fd);
+            fd = -1;
+            break;
+        }
+        const std::string encoded = base64(buffer, static_cast<size_t>(count));
+        if (!sessionSend("{\"id\":" + id + ",\"stream\":\"" + name + "\",\"data\":\"" +
+                         encoded + "\"}"))
+            return;
+    }
+}
+
+bool sessionBroker()
+{
+    if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) return false;
+    ::signal(SIGPIPE, SIG_IGN);
+    struct stat input{}, output{};
+    if (fstat(STDIN_FILENO, &input) || fstat(STDOUT_FILENO, &output) ||
+        !S_ISFIFO(input.st_mode) || !S_ISFIFO(output.st_mode)) return false;
+    const int outputFlags = fcntl(STDOUT_FILENO, F_GETFL);
+    if (outputFlags < 0 || fcntl(STDOUT_FILENO, F_SETFL, outputFlags | O_NONBLOCK) < 0)
+        return false;
+    try {
+        if (!installedHelpersMatch()) installAllHelpers();
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "Cannot install session helpers: %s\n", error.what());
+        return false;
+    }
+    std::string outputQueue;
+    size_t outputOffset = 0;
+    sessionOutputQueue = &outputQueue;
+    sessionOutputOverflow = false;
+    if (!sessionSend("{\"event\":\"ready\"}")) return false;
+    std::map<std::string, SessionChild> children;
+    std::string inputBuffer;
+    bool done = false;
+    while (!done) {
+        std::vector<pollfd> fds{{STDIN_FILENO, POLLIN | POLLHUP | POLLERR, 0}};
+        std::vector<std::pair<std::string, std::pair<int, bool>>> references;
+        for (auto &[id, child] : children) {
+            if (child.output >= 0) {
+                references.push_back({id, {child.output, false}});
+                fds.push_back({child.output, POLLIN | POLLHUP | POLLERR, 0});
+            }
+            if (child.error >= 0) {
+                references.push_back({id, {child.error, true}});
+                fds.push_back({child.error, POLLIN | POLLHUP | POLLERR, 0});
+            }
+        }
+        const size_t outputPollIndex = outputOffset < outputQueue.size() ? fds.size() : 0;
+        if (outputPollIndex)
+            fds.push_back({STDOUT_FILENO, POLLOUT | POLLHUP | POLLERR, 0});
+        const int result = poll(fds.data(), fds.size(), 500);
+        if (result < 0 && errno != EINTR) break;
+        if (sessionOutputOverflow) done = true;
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char buffer[8192];
+            const ssize_t count = read(STDIN_FILENO, buffer, sizeof buffer);
+            if (count <= 0) {
+                done = true;
+            } else {
+                inputBuffer.append(buffer, static_cast<size_t>(count));
+                if (inputBuffer.size() > 65536) done = true;
+                size_t newline;
+                while (!done && (newline = inputBuffer.find('\n')) != std::string::npos) {
+                    const std::string line = inputBuffer.substr(0, newline);
+                    inputBuffer.erase(0, newline + 1);
+                    std::vector<std::string> fields;
+                    size_t start = 0, tab;
+                    while ((tab = line.find('\t', start)) != std::string::npos) {
+                        fields.push_back(line.substr(start, tab - start));
+                        start = tab + 1;
+                    }
+                    fields.push_back(line.substr(start));
+                    if (fields[0] == "start" && fields.size() >= 2 && validToken(fields[1])) {
+                        if (!spawnChild(fields, children))
+                            sessionSend("{\"id\":" + fields[1] +
+                                        ",\"event\":\"error\",\"message\":\"Invalid or unavailable helper request.\"}");
+                    } else if (fields.size() == 3 && fields[0] == "write" && validToken(fields[1])) {
+                        const auto it = children.find(fields[1]);
+                        if (it == children.end()) continue;
+                        std::string data;
+                        if (!it->second.connections || !decodeBase64(fields[2], data) ||
+                            (data != "snapshot\n" && data != "quit\n")) {
+                            done = true;
+                            break;
+                        }
+                        const int fd = it->second.input;
+                        ssize_t written;
+                        do { written = write(fd, data.data(), data.size()); } while (written < 0 && errno == EINTR);
+                        if (written != static_cast<ssize_t>(data.size()))
+                            kill(it->second.pid, SIGTERM);
+                    } else if (fields.size() == 2 && fields[0] == "close" && validToken(fields[1])) {
+                        if (!children.count(fields[1])) continue;
+                        auto &child = children[fields[1]];
+                        if (child.input >= 0) { close(child.input); child.input = -1; }
+                    } else if (fields.size() == 2 && fields[0] == "kill" && validToken(fields[1])) {
+                        if (children.count(fields[1]))
+                            kill(-children[fields[1]].processGroup, SIGTERM);
+                    } else if (fields.size() == 1 && fields[0] == "install") {
+                        try {
+                            if (!installedHelpersMatch()) installAllHelpers();
+                            sessionSend("{\"event\":\"installed\"}");
+                        } catch (const std::exception &error) {
+                            sessionSend("{\"event\":\"install-error\",\"message\":" +
+                                        jsonString(error.what()) + "}");
+                        }
+                    } else if (fields.size() == 1 && fields[0] == "stop") {
+                        done = true;
+                    } else {
+                        done = true;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < references.size(); ++i) {
+            if (!(fds[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            auto it = children.find(references[i].first);
+            if (it == children.end()) continue;
+            auto &child = it->second;
+            if (references[i].second.second) drainStream(it->first, child.error, "stderr");
+            else drainStream(it->first, child.output, "stdout");
+        }
+        if (outputPollIndex) {
+            const short events = fds[outputPollIndex].revents;
+            if (events & (POLLHUP | POLLERR)) {
+                done = true;
+            } else if (events & POLLOUT) {
+                const ssize_t written = write(STDOUT_FILENO, outputQueue.data() + outputOffset,
+                                              outputQueue.size() - outputOffset);
+                if (written > 0) outputOffset += static_cast<size_t>(written);
+                else if (written == 0 ||
+                         (written < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+                    done = true;
+                if (outputOffset == outputQueue.size()) {
+                    outputQueue.clear();
+                    outputOffset = 0;
+                } else if (outputOffset >= 65536) {
+                    outputQueue.erase(0, outputOffset);
+                    outputOffset = 0;
+                }
+            }
+        }
+        if (sessionOutputOverflow) done = true;
+        for (auto it = children.begin(); it != children.end();) {
+            int status = 0;
+            if (waitpid(it->second.pid, &status, WNOHANG) == it->second.pid) {
+                auto &child = it->second;
+                if (child.output >= 0) drainStream(it->first, child.output, "stdout");
+                if (child.error >= 0) drainStream(it->first, child.error, "stderr");
+                sessionSend("{\"id\":" + it->first + ",\"event\":\"exit\",\"code\":" +
+                            std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status)) + "}");
+                for (int fd : {it->second.input, it->second.output, it->second.error})
+                    if (fd >= 0) close(fd);
+                it = children.erase(it);
+            } else ++it;
+        }
+    }
+    for (auto &[id, child] : children) { (void)id; kill(-child.processGroup, SIGTERM); }
+    const auto shutdownDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool remaining = true;
+    while (remaining && std::chrono::steady_clock::now() < shutdownDeadline) {
+        remaining = false;
+        for (auto &[id, child] : children) {
+            (void)id;
+            if (child.pid <= 0) continue;
+            int status = 0;
+            if (waitpid(child.pid, &status, WNOHANG) == child.pid)
+                child.pid = -1;
+            else
+                remaining = true;
+        }
+        if (remaining) usleep(10000);
+    }
+    for (auto &[id, child] : children) {
+        (void)id;
+        if (child.pid > 0) {
+            kill(-child.processGroup, SIGKILL);
+            int status = 0;
+            while (waitpid(child.pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        for (int fd : {child.input, child.output, child.error})
+            if (fd >= 0) close(fd);
+    }
+    sessionOutputQueue = nullptr;
+    if (sessionOutputOverflow)
+        std::fputs("Privileged session output exceeded its safety limit.\n", stderr);
+    return !sessionOutputOverflow;
+}
+}
 
 namespace {
 std::string jsonString(const std::string &text)
@@ -315,6 +677,14 @@ int capture(const char *interfaceName, bool withAttribution)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--check-install") == 0) {
+        try {
+            return installedHelpersMatch() ? 0 : 2;
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "Cannot check helper installation: %s\n", error.what());
+            return 1;
+        }
+    }
     if (argc == 2 && std::strcmp(argv[1], "--install") == 0) {
         if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) {
             std::fputs("Installation must be authorized with pkexec.\n", stderr);
@@ -341,6 +711,8 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    if (argc == 2 && std::strcmp(argv[1], "--session") == 0)
+        return sessionBroker() ? 0 : 1;
     if (geteuid() != 0 || !std::getenv("PKEXEC_UID")) {
         std::fputs("DNS capture must be started by pkexec.\n", stderr);
         return 1;

@@ -32,6 +32,10 @@ for path in "$installed_connection" "$installed_dns" "$installed_connection_poli
     test ! -e "$path"
 done
 
+check_status=0
+"$dns_history" --check-install || check_status=$?
+test "$check_status" -eq 2
+
 if env -u PKEXEC_UID "$dns_history" --install-all 2>/tmp/netactview-install-error; then
     echo "Installer accepted an unauthenticated invocation." >&2
     exit 1
@@ -45,6 +49,7 @@ printf 'obsolete attribution policy' >"$old_dns_policy"
 chmod 755 "$old_dns_capture" "$old_dns_attribution"
 
 PKEXEC_UID=1000 "$dns_history" --install-all
+"$dns_history" --check-install
 cmp "$connection_helper" "$installed_connection"
 cmp "$dns_history" "$installed_dns"
 cmp "$connection_policy" "$installed_connection_policy"
@@ -68,6 +73,15 @@ test "$(stat -c '%u:%g:%a' "$installed_dns_policy")" = 0:0:644
 for path in "$old_dns_capture" "$old_dns_attribution" "$old_dns_policy"; do
     test ! -e "$path"
 done
+
+NETACTVIEW_TEST_SESSION=1 python3 /test-session.py "$dns_history"
+
+printf 'X' | dd of="$installed_activity_policy" bs=1 count=1 conv=notrunc status=none
+check_status=0
+"$dns_history" --check-install || check_status=$?
+test "$check_status" -eq 2
+PKEXEC_UID=1000 "$dns_history" --install-all
+"$dns_history" --check-install
 
 rm -- "$installed_connection_policy"
 ln -s /etc/passwd "$installed_connection_policy"

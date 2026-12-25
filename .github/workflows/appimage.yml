@@ -41,7 +41,9 @@ jobs:
       - name: Test privileged installer in a disposable container
         run: |
           docker run --rm -v "$PWD/build:/build:ro" -v "$PWD/tests/installer_test.sh:/test.sh:ro" \
-            ubuntu:22.04 bash /test.sh /build/netactview-helper /build/org.netactview.inspect.policy \
+            -v "$PWD/tests/session_broker_test.py:/test-session.py:ro" \
+            ubuntu:22.04 bash -ec 'apt-get update -qq && apt-get install -y -qq python3 && exec bash /test.sh "$@"' \
+              _ /build/netactview-helper /build/org.netactview.inspect.policy \
               /build/netactview-dns-history /build/org.netactview.dns-capture.policy \
               /build/netactview-bandwidth /build/org.netactview.bandwidth.policy \
               /build/netactview-activity /build/org.netactview.activity.policy

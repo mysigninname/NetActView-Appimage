@@ -2,6 +2,7 @@
 #pragma once
 
 #include "bandwidth.h"
+#include "privileged_process.h"
 
 #include <QFutureWatcher>
 #include <QElapsedTimer>
@@ -11,6 +12,7 @@
 #include <QTimer>
 #include <QStringList>
 #include <QVector>
+#include <memory>
 
 extern "C" {
 #include "net.h"
@@ -35,6 +37,7 @@ class QToolButton;
 class QStandardItem;
 class QDockWidget;
 class QPlainTextEdit;
+class QTemporaryDir;
 class ThemeManager;
 namespace security { class Overview; }
 
@@ -103,6 +106,7 @@ private:
     void copyColumn(QAbstractItemView *view, int column);
     void contextMenu(QAbstractItemView *view, const QPoint &position);
     void showProcessDetails(const QString &pid, const QString &name);
+    void investigateProcess(const QString &pid, const QString &name);
     void addConnectionFilterActions(QMenu &menu, const QModelIndex &index);
     void updateFilter();
     void startDnsCapture();
@@ -147,8 +151,8 @@ private:
     QTimer *helperTimeout;
     QFutureWatcher<ConnectionSnapshot> watcher;
     ConnectionSnapshot lastSnapshot;
-    QProcess *helper;
-    QProcess *dnsCapture;
+    PrivilegedProcess *helper;
+    PrivilegedProcess *dnsCapture;
     QTimer dnsAttributionExpiryTimer;
     QTabWidget *tabs;
     QStandardItemModel *dnsModel;
@@ -159,7 +163,7 @@ private:
     QPushButton *dnsStart;
     QCheckBox *dnsAttribution;
     QLabel *dnsStatus;
-    QProcess *bandwidthMonitor;
+    PrivilegedProcess *bandwidthMonitor;
     QStandardItemModel *bandwidthModel;
     QSortFilterProxyModel *bandwidthProxy;
     QTreeView *bandwidthTable;
@@ -178,7 +182,9 @@ private:
     bool bandwidthReady = false;
     bool bandwidthAvailable = false;
     bool stoppingBandwidth = false;
-    QProcess *activityMonitor;
+    PrivilegedProcess *activityMonitor;
+    PrivilegedProcess *installerSession;
+    std::shared_ptr<QTemporaryDir> installerDirectory;
     QStandardItemModel *activityModel;
     QSortFilterProxyModel *activityProxy;
     QTableView *activityTable;

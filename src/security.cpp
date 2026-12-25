@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "security.h"
 #include "registration.h"
+#include "privileged_process.h"
 
 #include <QAction>
 #include <QCheckBox>
@@ -95,7 +96,7 @@ void Baseline::save(QSettings &settings) const
 }
 
 Overview::Overview(std::function<bool()> trusted, QWidget *parent)
-    : QWidget(parent), trustedHelper(std::move(trusted)), monitor(new QProcess(this)),
+    : QWidget(parent), trustedHelper(std::move(trusted)), monitor(new PrivilegedProcess(this)),
       startButton(new QPushButton(tr("Start security monitoring"), this)),
       listenerButton(new QPushButton(this)), outboundButton(new QPushButton(this)),
       health(new QLabel(this)), model(new QStandardItemModel(this)),
@@ -158,16 +159,16 @@ Overview::Overview(std::function<bool()> trusted, QWidget *parent)
     connect(outboundButton, &QPushButton::clicked, this, [this] { setFilter(tr("Outbound")); });
     connect(all, &QPushButton::clicked, this, [this] { setFilter({}); });
     connect(settings, &QPushButton::clicked, this, [this] { settingsDialog(); });
-    connect(monitor, &QProcess::readyReadStandardOutput, this, [this] { read(); });
-    connect(monitor, &QProcess::readyReadStandardError, this, [this] {
+    connect(monitor, &PrivilegedProcess::readyReadStandardOutput, this, [this] { read(); });
+    connect(monitor, &PrivilegedProcess::readyReadStandardError, this, [this] {
         const QString text = QString::fromLocal8Bit(monitor->readAllStandardError()).trimmed();
         if (!text.isEmpty()) helperError = text.right(2048);
     });
-    connect(monitor, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(monitor, &PrivilegedProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (!stopping && startButton->isChecked() && error != QProcess::Crashed)
             fail(tr("Security monitor error: %1").arg(monitor->errorString()));
     });
-    connect(monitor, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+    connect(monitor, qOverload<int, QProcess::ExitStatus>(&PrivilegedProcess::finished), this,
             [this](int, QProcess::ExitStatus) {
         if (!stopping && startButton->isChecked())
             fail(helperError.isEmpty() ? tr("Security monitoring stopped unexpectedly.") : helperError);
@@ -207,7 +208,7 @@ void Overview::start()
         return;
     }
     if (!trustedHelper()) {
-        fail(tr("A trusted activity helper, policy and pkexec are required. "
+        fail(tr("A trusted activity helper, DNS History session launcher, policies and pkexec are required. "
                 "Use Edit > Install or update privileged helpers."));
         return;
     }

@@ -21,6 +21,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QDockWidget>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -44,6 +45,7 @@
 #include <QSettings>
 #include <QSet>
 #include <QSignalBlocker>
+#include <QSharedPointer>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
 #include <QStatusBar>
@@ -361,6 +363,12 @@ bool trustedFile(const QString &path, bool executable)
     return true;
 }
 
+bool trustedSessionLauncher()
+{
+    return trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
+           trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false);
+}
+
 QString dnsAttributionKey(const QJsonObject &object)
 {
     const QString transport = object.value(QStringLiteral("transport")).toString().toUpper();
@@ -412,20 +420,21 @@ MainWindow::MainWindow()
     : model(new QStandardItemModel(this)), proxy(new ConnectionFilter(this)),
       table(new QTableView(this)), filter(new QLineEdit(this)),
       status(new QLabel(this)), timer(new QTimer(this)), helperTimeout(new QTimer(this)),
-      helper(new QProcess(this)), dnsCapture(new QProcess(this)),
+      helper(new PrivilegedProcess(this)), dnsCapture(new PrivilegedProcess(this)),
       tabs(new QTabWidget(this)),
       dnsModel(new QStandardItemModel(this)), dnsProxy(new QSortFilterProxyModel(this)),
       dnsTable(new QTableView(this)), dnsFilter(new QLineEdit(this)),
       dnsInterface(new QComboBox(this)), dnsStart(new QPushButton(tr("Start capture"), this)),
       dnsAttribution(new QCheckBox(tr("Use eBPF process attribution"), this)),
       dnsStatus(new QLabel(tr("Capture stopped. No DNS packets are recorded."), this)),
-      bandwidthMonitor(new QProcess(this)), bandwidthModel(new QStandardItemModel(this)),
+      bandwidthMonitor(new PrivilegedProcess(this)), bandwidthModel(new QStandardItemModel(this)),
       bandwidthProxy(new QSortFilterProxyModel(this)), bandwidthTable(new QTreeView(this)),
       bandwidthFilter(new QLineEdit(this)), bandwidthInterface(new QComboBox(this)),
       bandwidthStart(new QPushButton(tr("Start monitoring"), this)),
       bandwidthGroup(new QCheckBox(tr("Group by program"), this)),
       bandwidthStatus(new QLabel(tr("Monitoring stopped."), this)),
-      activityMonitor(new QProcess(this)), activityModel(new QStandardItemModel(this)),
+      activityMonitor(new PrivilegedProcess(this)), activityModel(new QStandardItemModel(this)),
+      installerSession(new PrivilegedProcess(this)),
       activityProxy(new ActivityFilter(this)), activityTable(new QTableView(this)),
       activityProtocols(new QToolButton(this)), activityExclusions(new QLineEdit(this)),
       activityStart(new QPushButton(tr("Start monitoring"), this)), activityStatus(new QLabel(this)),
@@ -478,6 +487,7 @@ MainWindow::MainWindow()
     auto *layout = new QVBoxLayout(connections);
     securityOverview = new security::Overview([] {
         return trustedFile(QStringLiteral("/usr/bin/pkexec"), true) &&
+               trustedSessionLauncher() &&
                trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) &&
                trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false);
     }, connections);
@@ -582,16 +592,16 @@ MainWindow::MainWindow()
         }
         updateActivityControls();
     });
-    connect(activityMonitor, &QProcess::readyReadStandardOutput, this, &MainWindow::readActivity);
-    connect(activityMonitor, &QProcess::readyReadStandardError, this, [this] {
+    connect(activityMonitor, &PrivilegedProcess::readyReadStandardOutput, this, &MainWindow::readActivity);
+    connect(activityMonitor, &PrivilegedProcess::readyReadStandardError, this, [this] {
         const QString message = QString::fromLocal8Bit(activityMonitor->readAllStandardError()).trimmed();
         if (!message.isEmpty()) activityError = message.right(2048);
     });
-    connect(activityMonitor, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(activityMonitor, &PrivilegedProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (activityStart->isChecked() && !stoppingActivity && error != QProcess::Crashed)
             activityFailed(tr("Activity monitor error: %1").arg(activityMonitor->errorString()));
     });
-    connect(activityMonitor, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+    connect(activityMonitor, qOverload<int, QProcess::ExitStatus>(&PrivilegedProcess::finished),
             this, [this](int, QProcess::ExitStatus) {
         if (activityStart->isChecked() && !stoppingActivity)
             activityFailed(activityError.isEmpty() ? tr("Authorization was cancelled or monitoring stopped.")
@@ -739,20 +749,20 @@ MainWindow::MainWindow()
     });
     connect(clearBandwidth, &QPushButton::clicked, this, &MainWindow::clearBandwidthData);
     connect(exportBandwidth, &QPushButton::clicked, this, &MainWindow::exportBandwidth);
-    connect(bandwidthMonitor, &QProcess::stateChanged, this, [this] { updateBandwidthControls(); });
-    connect(bandwidthMonitor, &QProcess::readyReadStandardOutput, this, &MainWindow::readBandwidth);
-    connect(bandwidthMonitor, &QProcess::readyReadStandardError, this, [this] {
+    connect(bandwidthMonitor, &PrivilegedProcess::stateChanged, this, [this] { updateBandwidthControls(); });
+    connect(bandwidthMonitor, &PrivilegedProcess::readyReadStandardOutput, this, &MainWindow::readBandwidth);
+    connect(bandwidthMonitor, &PrivilegedProcess::readyReadStandardError, this, [this] {
         const QString message = QString::fromLocal8Bit(bandwidthMonitor->readAllStandardError()).trimmed();
         if (!message.isEmpty()) {
             bandwidthError = message.right(2048);
             qWarning().noquote() << tr("Bandwidth helper: %1").arg(bandwidthError);
         }
     });
-    connect(bandwidthMonitor, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(bandwidthMonitor, &PrivilegedProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (bandwidthStart->isChecked() && !stoppingBandwidth && error != QProcess::Crashed)
             bandwidthFailed(tr("Bandwidth monitor error: %1").arg(bandwidthMonitor->errorString()));
     });
-    connect(bandwidthMonitor, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+    connect(bandwidthMonitor, qOverload<int, QProcess::ExitStatus>(&PrivilegedProcess::finished),
             this, [this](int, QProcess::ExitStatus status) {
         if (bandwidthStart->isChecked() && !stoppingBandwidth) {
             bandwidthFailed(!bandwidthError.isEmpty() ? bandwidthError : status == QProcess::NormalExit
@@ -775,7 +785,7 @@ MainWindow::MainWindow()
     connect(exportDns, &QPushButton::clicked, this, &MainWindow::exportDnsData);
     dnsCaptureAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
                           trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false);
-    connect(dnsCapture, &QProcess::stateChanged, this, [this] { updateDnsControls(); });
+    connect(dnsCapture, &PrivilegedProcess::stateChanged, this, [this] { updateDnsControls(); });
     dnsAttributionExpiryTimer.setInterval(1000);
     connect(&dnsAttributionExpiryTimer, &QTimer::timeout,
             this, &MainWindow::pruneDnsAttributionEvents);
@@ -821,6 +831,41 @@ MainWindow::MainWindow()
     auto *installAction = edit->addAction(tr("Install or update privileged helpers..."));
     installAction->setObjectName(QStringLiteral("installPrivilegedHelper"));
     connect(installAction, &QAction::triggered, this, &MainWindow::installHelpers);
+    auto *installCheck = new QProcess(this);
+    connect(edit, &QMenu::aboutToShow, this, [this, installAction, installCheck] {
+        if (installCheck->state() != QProcess::NotRunning)
+            return;
+        const QByteArray sharunDir = qgetenv("SHARUN_DIR");
+        const QString installer = QDir(QString::fromLocal8Bit(sharunDir))
+                                      .filePath(QStringLiteral("shared/libexec/netactview-dns-history"));
+        if (sharunDir.isEmpty() || !QFileInfo(installer).isExecutable()) {
+            installAction->setText(tr("Install or update privileged helpers... (status unavailable)"));
+            return;
+        }
+        if (!trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_HELPER_PATH), true) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_POLICY_PATH), false) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH), true) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) ||
+            !trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false)) {
+            installAction->setText(tr("Install or update privileged helpers... (missing or untrusted)"));
+            return;
+        }
+        installAction->setText(tr("Install or update privileged helpers... (checking...)"));
+        installCheck->start(installer, {QStringLiteral("--check-install")});
+    });
+    connect(installCheck, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [installAction](int code, QProcess::ExitStatus status) {
+        installAction->setText(status != QProcess::NormalExit || (code != 0 && code != 2)
+                                   ? tr("Install or update privileged helpers... (status unavailable)")
+                                   : code == 0 ? tr("Install or update privileged helpers... (up to date)")
+                                               : tr("Install or update privileged helpers... (update needed)"));
+    });
+    connect(installCheck, &QProcess::errorOccurred, this, [installAction](QProcess::ProcessError) {
+        installAction->setText(tr("Install or update privileged helpers... (status unavailable)"));
+    });
     dnsAction = edit->addAction(tr("Resolve host names"));
     dnsAction->setObjectName(QStringLiteral("resolveHostNames"));
     dnsAction->setCheckable(true);
@@ -902,27 +947,50 @@ MainWindow::MainWindow()
     auto *about = help->addAction(tr("About"));
     about->setObjectName(QStringLiteral("aboutHelp"));
     connect(about, &QAction::triggered, this, [this] { showHelp(this, HelpTopic::About); });
-    connect(helper, &QProcess::readyReadStandardOutput, this, &MainWindow::readHelper);
+    connect(helper, &PrivilegedProcess::readyReadStandardOutput, this, &MainWindow::readHelper);
     helperTimeout->setSingleShot(true);
     connect(helperTimeout, &QTimer::timeout, this, [this] {
         helperFailed(tr("The process helper did not respond in time."));
     });
-    connect(helper, &QProcess::readyReadStandardError, this, [this] {
+    connect(helper, &PrivilegedProcess::readyReadStandardError, this, [this] {
         const QString message = QString::fromLocal8Bit(helper->readAllStandardError()).trimmed();
         if (!message.isEmpty())
             helperWarning = message.left(2048);
     });
-    connect(helper, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(helper, &PrivilegedProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (helperAction->isChecked() && error != QProcess::Crashed)
             helperFailed(tr("Process helper error: %1").arg(helper->errorString()));
     });
-    connect(helper, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+    connect(helper, qOverload<int, QProcess::ExitStatus>(&PrivilegedProcess::finished),
             this, [this](int, QProcess::ExitStatus) {
         if (helperAction->isChecked())
             helperFailed(helperWarning.isEmpty() ? tr("Authorization was cancelled or the helper stopped.") : helperWarning);
     });
-    connect(dnsCapture, &QProcess::readyReadStandardOutput, this, &MainWindow::readDnsCapture);
-    connect(dnsCapture, &QProcess::readyReadStandardError, this, [this] {
+    connect(installerSession, &PrivilegedProcess::sessionReady, this, [this] {
+        installerDirectory.reset();
+        dnsCaptureAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
+                              trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false);
+        bandwidthAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH), true) &&
+                             trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false);
+        activityAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) &&
+                            trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false);
+        updateDnsControls();
+        updateBandwidthControls();
+        updateActivityControls();
+        QMessageBox::information(this, tr("Privileged session ready"),
+                                 tr("The helper session is authorized and ready. Its helpers will remain "
+                                    "available until NetActView closes."));
+    });
+    connect(installerSession, &PrivilegedProcess::sessionError, this, [this](const QString &message) {
+        QMessageBox::warning(this, tr("Privileged session failed"), message);
+        installerDirectory.reset();
+    });
+    connect(installerSession, qOverload<int, QProcess::ExitStatus>(&PrivilegedProcess::finished),
+            this, [this](int, QProcess::ExitStatus) {
+        installerDirectory.reset();
+    });
+    connect(dnsCapture, &PrivilegedProcess::readyReadStandardOutput, this, &MainWindow::readDnsCapture);
+    connect(dnsCapture, &PrivilegedProcess::readyReadStandardError, this, [this] {
         const QString message = QString::fromLocal8Bit(dnsCapture->readAllStandardError()).trimmed();
         if (!message.isEmpty()) {
             dnsCaptureError = message.left(2048);
@@ -930,11 +998,11 @@ MainWindow::MainWindow()
                 dnsStatus->setText(tr("DNS helper: %1").arg(dnsCaptureError));
         }
     });
-    connect(dnsCapture, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+    connect(dnsCapture, &PrivilegedProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (dnsStart->isChecked() && !stoppingDnsCapture && error != QProcess::Crashed)
             dnsCaptureFailed(tr("DNS capture error: %1").arg(dnsCapture->errorString()));
     });
-    connect(dnsCapture, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+    connect(dnsCapture, qOverload<int, QProcess::ExitStatus>(&PrivilegedProcess::finished),
             this, [this](int, QProcess::ExitStatus status) {
         if (dnsStart->isChecked() && !stoppingDnsCapture) {
             dnsCaptureFailed(!dnsCaptureError.isEmpty() ? dnsCaptureError : status == QProcess::NormalExit
@@ -1008,6 +1076,7 @@ MainWindow::~MainWindow()
     stopDnsCapture();
     stopBandwidth();
     stopActivity();
+    PrivilegedProcess::shutdownSession();
     watcher.waitForFinished();
     nactv_net_free();
 }
@@ -1283,6 +1352,10 @@ void MainWindow::startHelper()
         helperFailed(tr("A trusted /usr/bin/pkexec is required. Install your distribution's polkit package."));
         return;
     }
+    if (!trustedSessionLauncher()) {
+        helperFailed(tr("The trusted DNS History session launcher is missing. Use Edit > Install or update privileged helpers."));
+        return;
+    }
     if (!trustedFile(helperPath, true) || !trustedFile(QString::fromUtf8(NETACTVIEW_POLICY_PATH), false)) {
         helperFailed(tr("The helper or policy is missing or untrusted. Use Edit > Install or update privileged helpers."));
         return;
@@ -1352,7 +1425,7 @@ void MainWindow::startDnsCapture()
         dnsAttributionExpiryTimer.start();
         arguments << QStringLiteral("--with-attribution");
     }
-    dnsStatus->setText(tr("Waiting for administrator authorization..."));
+    dnsStatus->setText(tr("Waiting for the privileged helper session..."));
     dnsCapture->start(QStringLiteral("/usr/bin/pkexec"), arguments);
 }
 
@@ -1425,55 +1498,22 @@ void MainWindow::installHelpers()
         return;
     }
     if (QMessageBox::question(this, tr("Install or update privileged helpers"),
-            tr("Install or update the Connections, activity, DNS History and Process Bandwidth helpers as root?\n\n"
-               "Connections process details, brief activity, DNS capture and bandwidth monitoring each require "
-               "separate authorization when used. Only proceed if you trust this AppImage."))
+            tr("Install or update the Connections, activity, DNS History and Process Bandwidth helpers, "
+               "then keep one restricted privileged session open until NetActView closes?\n\n"
+               "The session can launch only NetActView's listed helpers. Only proceed if you trust this AppImage."))
         != QMessageBox::Yes)
         return;
-    auto directory = std::make_shared<QTemporaryDir>(QStringLiteral("/tmp/netactview-installer-XXXXXX"));
+    installerDirectory = std::make_shared<QTemporaryDir>(QStringLiteral("/tmp/netactview-installer-XXXXXX"));
     QString stageError;
-    const QString stagedInstaller = stageInstaller(installer, *directory, stageError,
+    const QString stagedInstaller = stageInstaller(installer, *installerDirectory, stageError,
                                                    QStringLiteral("netactview-dns-history"));
     if (stagedInstaller.isEmpty()) {
+        installerDirectory.reset();
         QMessageBox::warning(this, tr("Helper installation failed"),
                              tr("Could not prepare the installer: %1").arg(stageError));
         return;
     }
-    auto *process = new QProcess(this);
-    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this, process, directory](int code, QProcess::ExitStatus status) {
-        const QString error = QString::fromLocal8Bit(process->readAllStandardError()).trimmed().left(4096);
-        if (status == QProcess::NormalExit && code == 0 &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_HELPER_PATH), true) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_POLICY_PATH), false) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_PATH), true) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) &&
-            trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false)) {
-            dnsCaptureAvailable = true;
-            bandwidthAvailable = true;
-            activityAvailable = true;
-            updateDnsControls();
-            updateBandwidthControls();
-            updateActivityControls();
-            if (!bandwidthStart->isChecked())
-                bandwidthStatus->setText(tr("Monitoring stopped."));
-            QMessageBox::information(this, tr("Helpers installed"),
-                                     tr("Installation complete. DNS capture, activity and bandwidth monitoring and "
-                                        "Connections process details are authorized separately when started."));
-        } else {
-            QMessageBox::warning(this, tr("Helper installation failed"),
-                                 error.isEmpty() ? tr("Installation was cancelled or failed.") : error);
-        }
-        process->deleteLater();
-    });
-    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
-        QMessageBox::warning(this, tr("Helper installation failed"), process->errorString());
-        process->deleteLater();
-    });
-    process->start(QStringLiteral("/usr/bin/pkexec"), {stagedInstaller, QStringLiteral("--install-all")});
+    installerSession->startSession(stagedInstaller);
 }
 
 void MainWindow::readDnsCapture()
@@ -1739,7 +1779,8 @@ void MainWindow::startActivity()
             tr("Monitor TCP connection lifetimes and UDP and ICMP socket activity in this network "
                "namespace, including activity from other users? The helper reads addresses, ports "
                "and process names, but not packet contents. Records remain in memory. "
-               "Starting requires separate administrator authorization."))
+               "The first privileged feature started may request administrator authorization; the session ends "
+               "when NetActView closes."))
         != QMessageBox::Yes) {
         const QSignalBlocker blocker(activityStart);
         activityStart->setChecked(false);
@@ -1748,6 +1789,10 @@ void MainWindow::startActivity()
     activityFailure.clear();
     if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
         activityFailed(tr("A trusted /usr/bin/pkexec is required."));
+        return;
+    }
+    if (!trustedSessionLauncher()) {
+        activityFailed(tr("The trusted DNS History session launcher is missing. Use Edit > Install or update privileged helpers."));
         return;
     }
     const QString path = QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH);
@@ -1961,6 +2006,10 @@ void MainWindow::startBandwidth()
         bandwidthFailed(tr("A trusted /usr/bin/pkexec is required. Install your distribution's polkit package."));
         return;
     }
+    if (!trustedSessionLauncher()) {
+        bandwidthFailed(tr("The trusted DNS History session launcher is missing. Use Edit > Install or update privileged helpers."));
+        return;
+    }
     if (!trustedFile(monitorPath, true) ||
         !trustedFile(QString::fromUtf8(NETACTVIEW_BANDWIDTH_POLICY_PATH), false)) {
         bandwidthAvailable = false;
@@ -1977,7 +2026,7 @@ void MainWindow::startBandwidth()
         arguments << QStringLiteral("--monitor-all");
     else
         arguments << QStringLiteral("--monitor") << interfaceName;
-    bandwidthStatus->setText(tr("Waiting for administrator authorization..."));
+    bandwidthStatus->setText(tr("Waiting for the privileged helper session..."));
     bandwidthMonitor->start(QStringLiteral("/usr/bin/pkexec"), arguments);
 }
 
@@ -2446,6 +2495,13 @@ void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
         const QString pid = index.siblingAtColumn(6).data().toString();
         const QString name = index.siblingAtColumn(7).data().toString();
         menu.addAction(tr("Process details..."), this, [this, pid, name] { showProcessDetails(pid, name); });
+        menu.addAction(tr("Investigate connection attempts..."), this,
+                       [this, pid, name] { investigateProcess(pid, name); });
+    } else if (view == activityTable) {
+        const QString pid = index.siblingAtColumn(4).data().toString();
+        const QString name = index.siblingAtColumn(3).data().toString();
+        menu.addAction(tr("Investigate connection attempts..."), this,
+                       [this, pid, name] { investigateProcess(pid, name); });
     }
     const auto text = index.data().toString();
     QStringList addresses;
@@ -2457,6 +2513,7 @@ void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
         if (!address.isNull())
             addresses << address.toString();
     }
+
     if (!addresses.isEmpty()) {
         menu.addSeparator();
         if (addresses.size() == 1) {
@@ -2473,6 +2530,146 @@ void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
         }
     }
     menu.exec(view->viewport()->mapToGlobal(position));
+}
+
+void MainWindow::investigateProcess(const QString &pidText, const QString &name)
+{
+    bool valid = false;
+    const uint pid = pidText.toUInt(&valid);
+    if (!valid || pid <= 1) {
+        QMessageBox::information(this, tr("Connection investigation"),
+                                 tr("This row does not have a known process ID to investigate."));
+        return;
+    }
+    QFile procStat(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (!procStat.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, tr("Connection investigation unavailable"),
+                             tr("Cannot verify the selected process identity."));
+        return;
+    }
+    const QByteArray statLine = procStat.read(4096);
+    const qsizetype commandEnd = statLine.lastIndexOf(')');
+    const QList<QByteArray> statFields = commandEnd < 0 ? QList<QByteArray>()
+                                                        : statLine.mid(commandEnd + 1).simplified().split(' ');
+    if (statFields.size() <= 19 || statFields.at(19).isEmpty() ||
+        statFields.at(19).size() > 32 ||
+        std::any_of(statFields.at(19).cbegin(), statFields.at(19).cend(),
+                    [](char c) { return c < '0' || c > '9'; })) {
+        QMessageBox::warning(this, tr("Connection investigation unavailable"),
+                             tr("Cannot verify the selected process identity."));
+        return;
+    }
+    const QString startTime = QString::fromLatin1(statFields.at(19));
+    if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true) ||
+        !trustedSessionLauncher() ||
+        !trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) ||
+        !trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false)) {
+        QMessageBox::warning(this, tr("Connection investigation unavailable"),
+                             tr("A trusted activity helper, DNS History session launcher and policies are required. Install or update the "
+                                "privileged helpers first."));
+        return;
+    }
+    auto *dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(tr("Investigate %1 (PID %2)").arg(name, QString::number(pid)));
+    dialog->resize(850, 520);
+    auto *layout = new QVBoxLayout(dialog);
+    auto *summary = new QLabel(
+        tr("Tracing connect() calls from this process's existing threads for up to 60 seconds. "
+           "Observed stack frames can identify code paths. A timer or event-loop frame is a correlation, "
+           "not proof of the original user action or exact timer."), dialog);
+    summary->setWordWrap(true);
+    layout->addWidget(summary);
+    auto *trigger = new QLabel(tr("Trigger assessment: waiting for a connection attempt."), dialog);
+    trigger->setWordWrap(true);
+    layout->addWidget(trigger);
+    auto *trace = new QPlainTextEdit(dialog);
+    trace->setReadOnly(true);
+    trace->setMaximumBlockCount(10000);
+    layout->addWidget(trace, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    layout->addWidget(buttons);
+    auto *process = new PrivilegedProcess(dialog);
+    process->setObjectName(QStringLiteral("connectionInvestigationProcess"));
+    const auto buffer = QSharedPointer<QByteArray>::create();
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+    connect(process, &PrivilegedProcess::readyReadStandardOutput, dialog, [process, buffer, trace, trigger] {
+        *buffer += process->readAllStandardOutput();
+        if (buffer->size() > 3 * 1024 * 1024) {
+            process->closeWriteChannel();
+            trace->appendPlainText(QObject::tr("Output limit reached; investigation stopped."));
+            return;
+        }
+        qsizetype offset = 0, newline = -1;
+        while ((newline = buffer->indexOf('\n', offset)) >= 0) {
+            if (newline - offset > 16384) {
+                trace->appendPlainText(QObject::tr("Oversized trace record; remaining output discarded."));
+                buffer->clear();
+                return;
+            }
+            const QByteArray line = buffer->mid(offset, newline - offset);
+            offset = newline + 1;
+            const auto doc = QJsonDocument::fromJson(line);
+            if (!doc.isObject()) {
+                trace->appendPlainText(QObject::tr("Invalid response from investigation helper."));
+                process->closeWriteChannel();
+                continue;
+            }
+            const QJsonObject object = doc.object();
+            const QString event = object.value(QStringLiteral("event")).toString();
+            if (event == QLatin1String("trace")) {
+                const QString text = object.value(QStringLiteral("text")).toString();
+                trace->appendPlainText(text);
+                if (text.contains(QStringLiteral("QTimer::timeout")) ||
+                    text.contains(QStringLiteral("QTimerInfoList::activateTimers"))) {
+                    trigger->setText(QObject::tr("Trigger assessment: a Qt timer callback appears in the stack. "
+                                                 "The exact timer and what scheduled it are not identified."));
+                } else if (text.contains(QStringLiteral("QCoreApplication::notifyInternal2")) ||
+                           text.contains(QStringLiteral("QMetaCallEvent"))) {
+                    trigger->setText(QObject::tr("Trigger assessment: Qt event or queued-callback dispatch "
+                                                 "appears in the stack; the originating user action is unknown."));
+                } else if (text.contains(QStringLiteral("connect("))) {
+                    trigger->setText(QObject::tr("Connection attempt observed. Review the stack, if available, "
+                                                 "to identify the calling component."));
+                }
+            } else if (event == QLatin1String("notice")) {
+                trace->appendPlainText(object.value(QStringLiteral("message")).toString());
+            } else if (event == QLatin1String("ready")) {
+                trigger->setText(QObject::tr("Waiting for strace to report connection attempts."));
+            }
+        }
+        if (offset)
+            buffer->remove(0, offset);
+    });
+    connect(process, &PrivilegedProcess::readyReadStandardError, dialog, [process, trace] {
+        const QString error = QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
+        if (!error.isEmpty())
+            trace->appendPlainText(QObject::tr("Investigation error: %1").arg(error));
+    });
+    connect(process, &PrivilegedProcess::sessionError, dialog, [trace](const QString &message) {
+        trace->appendPlainText(message);
+    });
+    connect(process, &PrivilegedProcess::finished, dialog, [trace, trigger](int code, QProcess::ExitStatus) {
+        if (code != 0)
+            trigger->setText(QObject::tr("Investigation failed. See the output below."));
+        else if (trace->toPlainText().indexOf(QStringLiteral("connect(")) < 0)
+            trigger->setText(QObject::tr("No connection attempts were observed during this trace."));
+        trace->appendPlainText(QObject::tr("Investigation stopped. Traces are temporary and were not saved."));
+    });
+    connect(dialog, &QDialog::finished, process, [process] {
+        if (process->state() != QProcess::NotRunning) {
+            process->closeWriteChannel();
+            if (!process->waitForFinished(1500)) {
+                process->terminate();
+                if (!process->waitForFinished(1000))
+                    process->kill();
+            }
+        }
+    });
+    dialog->show();
+    process->start(QStringLiteral("/usr/bin/pkexec"),
+                   {QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH),
+                    QStringLiteral("--investigate"), QString::number(pid), startTime});
 }
 
 void MainWindow::showProcessDetails(const QString &pidText, const QString &name)

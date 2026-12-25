@@ -25,6 +25,81 @@ class ActivityHelperTest(unittest.TestCase):
             self.assertIn(b"pkexec", result.stderr)
             self.assertEqual(result.stdout, b"")
 
+    @unittest.skipUnless(LIVE, "requires an explicitly enabled privileged tracing environment")
+    def test_investigation_captures_selected_process_connect_stack(self):
+        account = pwd.getpwnam("nobody")
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        target_code = f"""
+import socket, threading, time
+def connect_from_worker():
+    print(threading.get_native_id(), flush=True)
+    while True:
+        with socket.socket() as client:
+            client.connect(('127.0.0.1', {server.getsockname()[1]}))
+        time.sleep(0.25)
+threading.Thread(target=connect_from_worker).start()
+"""
+        target = subprocess.Popen(
+            ["python3", "-c", target_code],
+            preexec_fn=lambda: (os.setgroups([]), os.setgid(account.pw_gid), os.setuid(account.pw_uid)),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        helper = None
+        try:
+            self.assertTrue(select.select([target.stdout], [], [], 5)[0])
+            worker = int(target.stdout.readline())
+            self.assertNotEqual(worker, target.pid)
+            start_time = ""
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    with open(f"/proc/{target.pid}/stat", encoding="ascii") as stat_file:
+                        fields = stat_file.read().rsplit(")", 1)[1].split()
+                    start_time = fields[19]
+                    break
+                except (FileNotFoundError, IndexError):
+                    time.sleep(0.01)
+            self.assertTrue(start_time, "target process did not start")
+            env = {"PKEXEC_UID": str(account.pw_uid)}
+            helper = subprocess.Popen([HELPER, "--investigate", str(target.pid), start_time], env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      bufsize=0)
+            self.assertTrue(select.select([helper.stdout], [], [], 5)[0], "investigator did not start")
+            ready = json.loads(helper.stdout.readline())
+            self.assertEqual(ready["event"], "ready")
+            deadline = time.monotonic() + 5
+            received = ""
+            while time.monotonic() < deadline:
+                if not select.select([helper.stdout], [], [], deadline - time.monotonic())[0]:
+                    break
+                line = helper.stdout.readline()
+                if not line:
+                    break
+                record = json.loads(line)
+                if record.get("event") == "trace":
+                    received += record["text"]
+                if "connect(" in received and " > " in received:
+                    break
+            self.assertIn("connect(", received)
+            self.assertIn(f"htons({server.getsockname()[1]})", received)
+            self.assertIn(" > ", received)
+        finally:
+            if helper:
+                helper.stdin.close()
+                try:
+                    helper.wait(5)
+                except subprocess.TimeoutExpired:
+                    helper.kill()
+                    helper.wait()
+                helper.stdout.close()
+                helper.stderr.close()
+            target.terminate()
+            target.wait(5)
+            target.stdout.close()
+            server.close()
+
     @unittest.skipUnless(LIVE, "requires an explicitly enabled isolated root environment")
     def test_outbound_events_arrive_before_tcp_close(self):
         env = {"PKEXEC_UID": str(pwd.getpwnam("nobody").pw_uid)}

@@ -15,6 +15,7 @@ class QStandardItemModel;
 class QSortFilterProxyModel;
 class QTableView;
 class QTimer;
+class PrivilegedProcess;
 class QSettings;
 
 namespace security {
@@ -66,7 +67,7 @@ private:
     void setFilter(const QString &kind);
     std::function<bool()> trustedHelper;
     Baseline baseline;
-    QProcess *monitor;
+    PrivilegedProcess *monitor;
     QPushButton *startButton;
     QPushButton *listenerButton;
     QPushButton *outboundButton;

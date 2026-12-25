@@ -5,6 +5,7 @@
 #include "registration.h"
 #include "security.h"
 #include "theme.h"
+#include "privileged_process.h"
 
 #include <QAbstractItemModel>
 #include <QAbstractButton>
@@ -85,6 +86,19 @@ private slots:
         QCoreApplication::setOrganizationName(QStringLiteral("NetactViewTests"));
         QCoreApplication::setApplicationName(QStringLiteral("QtUi"));
         QStandardPaths::setTestModeEnabled(true);
+    }
+
+    void privilegedProcessBrokerStateEndsAtNotRunning()
+    {
+        PrivilegedProcess process;
+        process.brokerMode = true;
+        process.channelState = QProcess::Starting;
+        QCOMPARE(process.state(), QProcess::Starting);
+        process.channelRunning = true;
+        process.channelState = QProcess::Running;
+        QCOMPARE(process.state(), QProcess::Running);
+        process.acceptExit(0);
+        QCOMPARE(process.state(), QProcess::NotRunning);
     }
 
     void init()
@@ -175,6 +189,24 @@ private slots:
 
         interface->setCurrentIndex(0);
         QVERIFY(!start->isEnabled());
+    }
+
+    void helperStatusWithoutAppImage()
+    {
+        const bool hadSharun = qEnvironmentVariableIsSet("SHARUN_DIR");
+        const QByteArray sharun = qgetenv("SHARUN_DIR");
+        qunsetenv("SHARUN_DIR");
+        MainWindow window;
+        auto *action = window.findChild<QAction *>(QStringLiteral("installPrivilegedHelper"));
+        auto *menu = action ? qobject_cast<QMenu *>(action->parent()) : nullptr;
+        const bool invoked = menu && QMetaObject::invokeMethod(menu, "aboutToShow");
+        const QString text = action ? action->text() : QString();
+        if (hadSharun)
+            qputenv("SHARUN_DIR", sharun);
+        QVERIFY(action);
+        QVERIFY(menu);
+        QVERIFY(invoked);
+        QVERIFY(text.contains(QStringLiteral("status unavailable")));
     }
 
     void connectionsActivityFiltersAndAlerts()
@@ -350,7 +382,7 @@ private slots:
             seen = text.contains(QStringLiteral("systemd-resolved")) &&
                    text.contains(QStringLiteral("TCP is matched by connection")) &&
                    text.contains(QStringLiteral("Unknown")) &&
-                   text.contains(QStringLiteral("separately authorized")) &&
+                   text.contains(QStringLiteral("shared privileged session")) &&
                    text.contains(QStringLiteral("Encrypted DNS"));
             dialog->accept();
         });
@@ -806,7 +838,7 @@ private slots:
                 return;
             const QString text = content->toPlainText();
             seen = text.contains(QStringLiteral("eBPF")) &&
-                   text.contains(QStringLiteral("one administrator authorization")) &&
+                   text.contains(QStringLiteral("active shared privileged session")) &&
                    text.contains(QStringLiteral("Packet contents are never read")) &&
                    text.contains(QStringLiteral("Kernel (no process)")) &&
                    text.contains(QStringLiteral("ping"));
