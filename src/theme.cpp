@@ -11,9 +11,6 @@
 #include <QFileSystemWatcher>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QStyle>
-#include <QStyleFactory>
-#include <memory>
 
 ThemeManager::ThemeManager(QObject *parent)
     : QObject(parent), originalPalette(qApp->palette()), watcher(new QFileSystemWatcher(this))
@@ -115,17 +112,14 @@ void ThemeManager::apply()
             }
         }
     }
-    if (!dark) {
-        if (mode == "light" || originalPalette.color(QPalette::Window).lightness() < 128) {
-            std::unique_ptr<QStyle> fusion(QStyleFactory::create(QStringLiteral("Fusion")));
-            qApp->setPalette(fusion ? fusion->standardPalette() : originalPalette);
-        } else {
-            qApp->setPalette(originalPalette);
-        }
-        return;
-    }
-    QPalette palette(Qt::black);
-    const QColor window(45, 45, 48), base(30, 30, 32), text(235, 235, 235), disabled(135, 135, 135);
+    QPalette palette;
+    const QColor window(dark ? "#161b22" : "#f6f8fa");
+    const QColor base(dark ? "#0d1117" : "#ffffff");
+    const QColor text(dark ? "#e6edf3" : "#1f2328");
+    const QColor disabled(dark ? "#7d8590" : "#8c959f");
+    const QColor button(dark ? "#21262d" : "#f6f8fa");
+    const QColor border(dark ? "#30363d" : "#d1d9e0");
+    const QColor accent(dark ? "#1f6feb" : "#0969da");
     palette.setColor(QPalette::Window, window);
     palette.setColor(QPalette::WindowText, text);
     palette.setColor(QPalette::Base, base);
@@ -133,12 +127,22 @@ void ThemeManager::apply()
     palette.setColor(QPalette::ToolTipBase, window);
     palette.setColor(QPalette::ToolTipText, text);
     palette.setColor(QPalette::Text, text);
-    palette.setColor(QPalette::Button, window);
+    palette.setColor(QPalette::Button, button);
     palette.setColor(QPalette::ButtonText, text);
-    palette.setColor(QPalette::BrightText, Qt::red);
-    palette.setColor(QPalette::Highlight, QColor(53, 114, 173));
+    palette.setColor(QPalette::BrightText, QColor(dark ? "#ff7b72" : "#cf222e"));
+    palette.setColor(QPalette::Highlight, accent);
     palette.setColor(QPalette::HighlightedText, Qt::white);
+    palette.setColor(QPalette::Link, QColor(dark ? "#58a6ff" : "#0969da"));
+    palette.setColor(QPalette::LinkVisited, QColor(dark ? "#bc8cff" : "#8250df"));
+    palette.setColor(QPalette::PlaceholderText, QColor(dark ? "#9198a1" : "#59636e"));
+    palette.setColor(QPalette::Light, border);
+    palette.setColor(QPalette::Midlight, button);
+    palette.setColor(QPalette::Mid, border);
+    palette.setColor(QPalette::Dark, QColor(dark ? "#010409" : "#8c959f"));
+    palette.setColor(QPalette::Shadow, QColor(dark ? "#010409" : "#8c959f"));
     for (QPalette::ColorRole role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText})
         palette.setColor(QPalette::Disabled, role, disabled);
+    palette.setColor(QPalette::Disabled, QPalette::Highlight, border);
+    palette.setColor(QPalette::Disabled, QPalette::HighlightedText, disabled);
     qApp->setPalette(palette);
 }

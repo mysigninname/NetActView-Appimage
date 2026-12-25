@@ -19,10 +19,68 @@ class ActivityHelperTest(unittest.TestCase):
     def test_requires_pkexec(self):
         env = os.environ.copy()
         env.pop("PKEXEC_UID", None)
-        result = subprocess.run([HELPER, "--monitor"], env=env, capture_output=True, timeout=5)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"pkexec", result.stderr)
-        self.assertEqual(result.stdout, b"")
+        for mode in ("--monitor", "--monitor-security"):
+            result = subprocess.run([HELPER, mode], env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"pkexec", result.stderr)
+            self.assertEqual(result.stdout, b"")
+
+    @unittest.skipUnless(LIVE, "requires an explicitly enabled isolated root environment")
+    def test_outbound_events_arrive_before_tcp_close(self):
+        env = {"PKEXEC_UID": str(pwd.getpwnam("nobody").pw_uid)}
+        process = subprocess.Popen([HELPER, "--monitor-security"], env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertTrue(select.select([process.stdout], [], [], 5)[0], "security monitor did not start")
+            ready = json.loads(process.stdout.readline())
+            self.assertEqual(ready, {"event": "ready"})
+            server = socket.socket(socket.AF_INET)
+            client = socket.socket(socket.AF_INET)
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                server.bind(("127.0.0.1", 0))
+                server.listen(1)
+                client.connect(server.getsockname())
+                peer, _ = server.accept()
+                try:
+                    udp.sendto(b"test", ("127.0.0.1", server.getsockname()[1]))
+                    deadline = time.monotonic() + 5
+                    buffer = b""
+                    rows = []
+                    while time.monotonic() < deadline and len(rows) < 2:
+                        if not select.select([process.stdout], [], [], deadline - time.monotonic())[0]:
+                            break
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        if not chunk:
+                            self.fail("security monitor stopped")
+                        buffer += chunk
+                        while b"\n" in buffer:
+                            line, buffer = buffer.split(b"\n", 1)
+                            record = json.loads(line)
+                            if record.get("event") == "outbound" and record.get("pid") == os.getpid():
+                                rows.append(record)
+                    for protocol in ("TCP", "UDP"):
+                        self.assertTrue(any(row["protocol"] == protocol and
+                                            row["remote"] == "127.0.0.1" and
+                                            row["remotePort"] == server.getsockname()[1]
+                                            for row in rows), rows)
+                finally:
+                    peer.close()
+            finally:
+                udp.close()
+                client.close()
+                server.close()
+        finally:
+            process.stdin.close()
+            try:
+                code = process.wait(5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                self.fail("security monitor did not stop")
+            process.stdout.close()
+            process.stderr.close()
+        self.assertEqual(code, 0)
 
     @unittest.skipUnless(LIVE, "requires an explicitly enabled isolated root environment")
     def test_rejects_invalid_invocations(self):

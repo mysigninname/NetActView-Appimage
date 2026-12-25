@@ -33,7 +33,10 @@ class QCloseEvent;
 class QMenu;
 class QToolButton;
 class QStandardItem;
+class QDockWidget;
+class QPlainTextEdit;
 class ThemeManager;
+namespace security { class Overview; }
 
 struct ConnectionSnapshot {
     QVector<QStringList> rows;
@@ -99,6 +102,7 @@ private:
     void saveData(bool ask);
     void copyColumn(QAbstractItemView *view, int column);
     void contextMenu(QAbstractItemView *view, const QPoint &position);
+    void showProcessDetails(const QString &pid, const QString &name);
     void addConnectionFilterActions(QMenu &menu, const QModelIndex &index);
     void updateFilter();
     void startDnsCapture();
@@ -114,7 +118,8 @@ private:
     void updateDnsControls();
     void attributeDnsRows(const QString &key);
     void pruneDnsAttributionEvents();
-    void exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage);
+    void exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage,
+                     QAbstractItemView *selectedView = nullptr);
     void startBandwidth();
     void stopBandwidth();
     void readBandwidth();
@@ -134,6 +139,9 @@ private:
     QSortFilterProxyModel *proxy;
     QTableView *table;
     QLineEdit *filter;
+    QDockWidget *processDetailsDock;
+    QPlainTextEdit *processDetailsText;
+    security::Overview *securityOverview;
     QLabel *status;
     QTimer *timer;
     QTimer *helperTimeout;
@@ -176,10 +184,13 @@ private:
     QTableView *activityTable;
     QToolButton *activityProtocols;
     QLineEdit *activityExclusions;
+    QCheckBox *activityGroupByProcess;
     QPushButton *activityStart;
     QLabel *activityStatus;
+    QLabel *activityHealth;
     QByteArray activityOutput;
     QString activityError;
+    QString activityFailure;
     QString activityHookWarning;
     QString activityLossWarning;
     bool activityHistoryTruncated = false;

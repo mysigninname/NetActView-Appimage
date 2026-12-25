@@ -3,8 +3,8 @@
 <policyconfig>
   <vendor>Net Activity Viewer</vendor>
   <action id="org.netactview.activity">
-    <description>Monitor brief network activity</description>
-    <message>Authentication is required to monitor brief network activity</message>
+    <description>Monitor network activity and outbound connection attempts</description>
+    <message>Authentication is required to monitor network activity and outbound connection attempts</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

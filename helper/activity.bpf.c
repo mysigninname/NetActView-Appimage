@@ -225,6 +225,23 @@ int tcp_state(struct bpf_raw_tracepoint_args *ctx)
     if (!in_namespace(sk) || BPF_CORE_READ(sk, sk_protocol) != IPPROTO_TCP)
         return 0;
     __u64 key = (__u64)sk;
+    const __u32 zero = 0;
+    const struct config *config = bpf_map_lookup_elem(&settings, &zero);
+    if (config && config->reserved == 1) {
+        if (state == 2) {
+            struct activity_event *event = new_event(ACTIVITY_TCP_START, sk);
+            if (event) {
+                socket_addresses(event, sk);
+                event->protocol = IPPROTO_TCP;
+                const struct activity_owner *owner = bpf_map_lookup_elem(&connecting, &key);
+                if (owner)
+                    event->owner = *owner;
+                bpf_ringbuf_submit(event, 0);
+            }
+            bpf_map_delete_elem(&connecting, &key);
+        }
+        return 0;
+    }
     /* TCP_SYN_SENT and TCP_ESTABLISHED start a measured lifecycle. */
     if (state == 1 || state == 2) {
         const __u64 *existing = bpf_map_lookup_elem(&active_tcp, &key);

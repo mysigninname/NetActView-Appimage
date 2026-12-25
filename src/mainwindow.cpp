@@ -5,6 +5,7 @@
 #include "helpdialog.h"
 #include "installer.h"
 #include "registration.h"
+#include "security.h"
 #include "theme.h"
 
 #include <QAction>
@@ -19,6 +20,7 @@
 #include <QComboBox>
 #include <QDebug>
 #include <QDir>
+#include <QDockWidget>
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -46,6 +48,7 @@
 #include <QStandardItemModel>
 #include <QStatusBar>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QStyledItemDelegate>
 #include <QTableView>
 #include <QTemporaryDir>
@@ -64,6 +67,7 @@
 #include <utility>
 #include <pwd.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 extern "C" {
 #include "filter.h"
@@ -129,6 +133,25 @@ class ActivityFilter : public QSortFilterProxyModel
 {
 public:
     using QSortFilterProxyModel::QSortFilterProxyModel;
+    void setGrouped(bool enabled)
+    {
+        grouped = enabled;
+        updateOrder();
+    }
+
+    void updateOrder()
+    {
+        latestByProcess.clear();
+        if (grouped && sourceModel()) {
+            for (int row = 0; row < sourceModel()->rowCount(); ++row) {
+                if (filterAcceptsRow(row, QModelIndex()))
+                    latestByProcess[processKey(row)] = row;
+            }
+        }
+        invalidate();
+        sort(0, Qt::AscendingOrder);
+    }
+
     void setOptions(const QStringList &selected, const QString &text)
     {
         protocols = selected;
@@ -154,10 +177,21 @@ public:
         }
         if (escaped) name += QLatin1Char('\\');
         addName();
-        invalidateFilter();
+        updateOrder();
     }
 
 protected:
+    bool lessThan(const QModelIndex &left, const QModelIndex &right) const override
+    {
+        if (grouped) {
+            const int leftLatest = latestByProcess.value(processKey(left.row()), -1);
+            const int rightLatest = latestByProcess.value(processKey(right.row()), -1);
+            if (leftLatest != rightLatest)
+                return leftLatest > rightLatest;
+        }
+        return left.row() > right.row();
+    }
+
     bool filterAcceptsRow(int row, const QModelIndex &parent) const override
     {
         const QString value = sourceModel()->index(row, 1, parent).data().toString();
@@ -167,8 +201,18 @@ protected:
     }
 
 private:
+    QString processKey(int row) const
+    {
+        const QModelIndex process = sourceModel()->index(row, 3);
+        return process.data(Qt::UserRole).toBool()
+                   ? QStringLiteral("known:") + process.data().toString()
+                   : QStringLiteral("unknown");
+    }
+
     QStringList protocols;
     QSet<QString> excluded;
+    QHash<QString, int> latestByProcess;
+    bool grouped = false;
 };
 
 ConnectionSnapshot collectConnections()
@@ -405,6 +449,14 @@ MainWindow::MainWindow()
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    processDetailsDock = new QDockWidget(tr("Process details"), this);
+    processDetailsDock->setObjectName(QStringLiteral("processDetailsDock"));
+    processDetailsText = new QPlainTextEdit(processDetailsDock);
+    processDetailsText->setObjectName(QStringLiteral("processDetailsText"));
+    processDetailsText->setReadOnly(true);
+    processDetailsDock->setWidget(processDetailsText);
+    addDockWidget(Qt::RightDockWidgetArea, processDetailsDock);
+    processDetailsDock->hide();
     table->horizontalHeader()->setStretchLastSection(true);
     table->horizontalHeader()->setSectionsMovable(true);
     table->setColumnHidden(9, true);
@@ -412,9 +464,9 @@ MainWindow::MainWindow()
     filter->setObjectName(QStringLiteral("filter"));
     filter->setMaxLength(1024);
     auto updateFilterColors = [this](const QPalette &palette) {
-        filter->setStyleSheet(palette.color(QPalette::Base).lightness() < 128
-                                  ? QStringLiteral("QLineEdit#filter { color: white; background-color: #1e1e20; }")
-                                  : QString());
+        filter->setStyleSheet(QStringLiteral("QLineEdit#filter { color: %1; background-color: %2; }")
+                                 .arg(palette.color(QPalette::Text).name(),
+                                      palette.color(QPalette::Base).name()));
     };
     connect(qApp, &QApplication::paletteChanged, this, updateFilterColors);
     updateFilterColors(qApp->palette());
@@ -424,6 +476,12 @@ MainWindow::MainWindow()
 
     auto *connections = new QWidget(this);
     auto *layout = new QVBoxLayout(connections);
+    securityOverview = new security::Overview([] {
+        return trustedFile(QStringLiteral("/usr/bin/pkexec"), true) &&
+               trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_PATH), true) &&
+               trustedFile(QString::fromUtf8(NETACTVIEW_ACTIVITY_POLICY_PATH), false);
+    }, connections);
+    layout->addWidget(securityOverview);
     layout->addWidget(filter);
     layout->addWidget(filterWarning);
     layout->addWidget(table);
@@ -452,11 +510,34 @@ MainWindow::MainWindow()
     activityExclusions->setToolTip(tr("Exact, case-sensitive kernel process names (up to 15 bytes). "
                                       "Escape commas and backslashes with a backslash. "
                                       "Unknown processes cannot be excluded."));
+    activityGroupByProcess = new QCheckBox(tr("Group by process"), activityGroup);
+    activityGroupByProcess->setObjectName(QStringLiteral("activityGroupByProcess"));
+    activityHealth = new QLabel(activityGroup);
+    activityHealth->setObjectName(QStringLiteral("activityHealth"));
+    auto *exportActivity = new QToolButton(activityGroup);
+    exportActivity->setObjectName(QStringLiteral("activityExport"));
+    exportActivity->setText(tr("Export"));
+    exportActivity->setPopupMode(QToolButton::InstantPopup);
+    auto *exportActivityMenu = new QMenu(exportActivity);
+    auto *exportVisible = exportActivityMenu->addAction(tr("Export visible alerts..."));
+    exportVisible->setObjectName(QStringLiteral("activityExportVisible"));
+    auto *exportSelected = exportActivityMenu->addAction(tr("Export selected alerts..."));
+    exportSelected->setObjectName(QStringLiteral("activityExportSelected"));
+    exportActivity->setMenu(exportActivityMenu);
+    connect(exportVisible, &QAction::triggered, this, [this] {
+        exportTable(activityProxy, tr("Export brief activity alerts"), tr("There are no visible alerts to export."));
+    });
+    connect(exportSelected, &QAction::triggered, this, [this] {
+        exportTable(activityProxy, tr("Export selected activity alerts"), tr("Select alerts to export."), activityTable);
+    });
     auto *clearActivity = new QPushButton(tr("Clear"), activityGroup);
     clearActivity->setObjectName(QStringLiteral("activityClear"));
     activityControls->addWidget(activityStart);
+    activityControls->addWidget(activityHealth);
     activityControls->addWidget(activityProtocols);
     activityControls->addWidget(activityExclusions, 1);
+    activityControls->addWidget(activityGroupByProcess);
+    activityControls->addWidget(exportActivity);
     activityControls->addWidget(clearActivity);
     activityLayout->addLayout(activityControls);
     activityStatus->setObjectName(QStringLiteral("activityStatus"));
@@ -488,6 +569,9 @@ MainWindow::MainWindow()
     for (QAction *action : activityProtocolMenu->actions())
         connect(action, &QAction::toggled, this, filterActivity);
     connect(activityExclusions, &QLineEdit::textChanged, this, filterActivity);
+    connect(activityGroupByProcess, &QCheckBox::toggled, this, [this](bool grouped) {
+        static_cast<ActivityFilter *>(activityProxy)->setGrouped(grouped);
+    });
     filterActivity();
     connect(clearActivity, &QPushButton::clicked, this, [this] {
         activityModel->removeRows(0, activityModel->rowCount());
@@ -532,7 +616,7 @@ MainWindow::MainWindow()
     dnsTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
     dnsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     dnsTable->horizontalHeader()->setStretchLastSection(true);
-    for (QAbstractItemView *view : std::initializer_list<QAbstractItemView *>{table, dnsTable, bandwidthTable}) {
+    for (QAbstractItemView *view : std::initializer_list<QAbstractItemView *>{table, activityTable, dnsTable, bandwidthTable}) {
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(view, &QTableView::customContextMenuRequested, this,
                 [this, view](const QPoint &position) { contextMenu(view, position); });
@@ -894,6 +978,7 @@ MainWindow::MainWindow()
         interval->setCurrentIndex(intervalIndex);
     savePath = settings.value(QStringLiteral("file/savePath")).toString();
     bandwidthGroup->setChecked(settings.value(QStringLiteral("bandwidth/groupByProgram"), false).toBool());
+    activityGroupByProcess->setChecked(settings.value(QStringLiteral("activity/groupByProcess"), false).toBool());
     activityExclusions->setText(settings.value(QStringLiteral("activity/exclusions")).toString());
     if (settings.contains(QStringLiteral("activity/protocols"))) {
         const QStringList protocols = settings.value(QStringLiteral("activity/protocols")).toStringList();
@@ -911,6 +996,7 @@ MainWindow::MainWindow()
 
 MainWindow::~MainWindow()
 {
+    securityOverview->stop();
     timer->stop();
     {
         const QSignalBlocker blocker(helperAction);
@@ -928,6 +1014,7 @@ MainWindow::~MainWindow()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    securityOverview->stop();
     stopDnsCapture();
     {
         const QSignalBlocker blocker(bandwidthStart);
@@ -955,6 +1042,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     settings.setValue(QStringLiteral("refresh/enabled"), autoRefreshAction->isChecked());
     settings.setValue(QStringLiteral("file/savePath"), savePath);
     settings.setValue(QStringLiteral("bandwidth/groupByProgram"), bandwidthGroup->isChecked());
+    settings.setValue(QStringLiteral("activity/groupByProcess"), activityGroupByProcess->isChecked());
     settings.setValue(QStringLiteral("activity/exclusions"), activityExclusions->text());
     QStringList activityProtocolNames;
     for (const QAction *action : activityProtocols->menu()->actions())
@@ -982,6 +1070,24 @@ void MainWindow::refresh()
 void MainWindow::showSnapshot()
 {
     lastSnapshot = watcher.result();
+    if (securityOverview->monitoring()) {
+        bool complete = lastSnapshot.report.proc_error == 0;
+        for (int protocol = 0; protocol < NC_PROTOCOLS_NUMBER; ++protocol)
+            complete = complete && lastSnapshot.report.protocol_errors[protocol] == 0 &&
+                       lastSnapshot.report.malformed_lines[protocol] == 0;
+        QList<QStringList> listenerRows;
+        for (int row = 0; row < lastSnapshot.rows.size(); ++row) {
+            if (lastSnapshot.rows[row].value(3) != QLatin1String("LISTEN")) continue;
+            QStringList values = lastSnapshot.rows[row];
+            const auto process = privilegedProcesses.constFind(lastSnapshot.inodes.value(row));
+            if (process != privilegedProcesses.cend()) {
+                values[6] = process->pid;
+                values[7] = process->name;
+            }
+            listenerRows << values;
+        }
+        securityOverview->observeListeners(listenerRows, complete);
+    }
     if (lastSnapshot.statisticsValid)
         statisticsText = networkStatistics.update(lastSnapshot.bytesReceived, lastSnapshot.bytesSent,
                                                    historyClock.elapsed());
@@ -1573,11 +1679,28 @@ void MainWindow::exportDnsData()
     exportTable(dnsProxy, tr("Export DNS History"), tr("There are no DNS History rows to export."));
 }
 
-void MainWindow::exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage)
+void MainWindow::exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage,
+                             QAbstractItemView *selectedView)
 {
-    if (source->rowCount() == 0) {
+    QList<int> rows;
+    if (selectedView) {
+        for (const QModelIndex &index : selectedView->selectionModel()->selectedRows())
+            rows.append(index.row());
+        std::sort(rows.begin(), rows.end());
+    } else {
+        for (int row = 0; row < source->rowCount(); ++row)
+            rows.append(row);
+    }
+    if (rows.isEmpty()) {
         QMessageBox::information(this, tr("Nothing to export"), emptyMessage);
         return;
+    }
+    QList<QStringList> records;
+    for (int row : std::as_const(rows)) {
+        QStringList values;
+        for (int col = 0; col < source->columnCount(); ++col)
+            values << source->index(row, col).data().toString();
+        records << values;
     }
     const QString name = QFileDialog::getSaveFileName(this, title,
                                                        QString(), tr("CSV files (*.csv);;Text files (*.txt)"));
@@ -1598,10 +1721,9 @@ void MainWindow::exportTable(QSortFilterProxyModel *source, const QString &title
         values << (csv ? csvField(header) : header);
     }
     out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
-    for (int row = 0; row < source->rowCount(); ++row) {
+    for (const QStringList &record : std::as_const(records)) {
         values.clear();
-        for (int col = 0; col < source->columnCount(); ++col) {
-            const QString text = source->index(row, col).data().toString();
+        for (const QString &text : record) {
             values << (csv ? csvField(text) : text);
         }
         out << values.join(csv ? QLatin1Char(',') : QLatin1Char('\t')) << (csv ? "\r\n" : "\n");
@@ -1623,6 +1745,7 @@ void MainWindow::startActivity()
         activityStart->setChecked(false);
         return;
     }
+    activityFailure.clear();
     if (!trustedFile(QStringLiteral("/usr/bin/pkexec"), true)) {
         activityFailed(tr("A trusted /usr/bin/pkexec is required."));
         return;
@@ -1664,6 +1787,7 @@ void MainWindow::stopActivity()
 void MainWindow::activityFailed(const QString &message)
 {
     qWarning().noquote() << tr("Activity monitoring failed: %1").arg(message);
+    activityFailure = message.left(2048);
     activityReady = false;
     activityOutput.clear();
     {
@@ -1672,7 +1796,6 @@ void MainWindow::activityFailed(const QString &message)
     }
     if (!stoppingActivity)
         stopActivity();
-    activityStatus->setText(tr("Monitoring stopped: %1").arg(message.left(2048)));
     QMessageBox::warning(this, tr("Activity monitoring failed"), message);
 }
 
@@ -1681,14 +1804,21 @@ void MainWindow::updateActivityControls()
     const bool running = activityStart->isChecked() || activityMonitor->state() != QProcess::NotRunning;
     activityStart->setEnabled(running || activityAvailable);
     activityStart->setText(running ? tr("Stop monitoring") : tr("Start monitoring"));
+    const bool incomplete = !activityHookWarning.isEmpty() || !activityLossWarning.isEmpty() ||
+                            activityHistoryTruncated;
+    activityHealth->setText(!running ? (activityFailure.isEmpty() ? tr("Stopped") : tr("Stopped: error"))
+                                  : !activityReady ? tr("Starting")
+                                  : incomplete ? tr("Warning: incomplete") : tr("Active"));
     QString state = running ? (activityReady ? tr("Monitoring") : tr("Waiting for authorization"))
                             : activityAvailable ? tr("Monitoring stopped")
                                                 : tr("Use Edit > Install or update privileged helpers");
     state += tr(". %1 matching activity alerts in memory.").arg(activityProxy->rowCount());
+    if (!activityFailure.isEmpty()) state += QLatin1Char(' ') + activityFailure;
     if (!activityHookWarning.isEmpty()) state += QLatin1Char(' ') + activityHookWarning;
     if (!activityLossWarning.isEmpty()) state += QLatin1Char(' ') + activityLossWarning;
     if (activityHistoryTruncated) state += QLatin1Char(' ') + tr("Oldest records are discarded.");
     activityStatus->setText(state);
+    activityHealth->setToolTip(state);
 }
 
 void MainWindow::readActivity()
@@ -1806,6 +1936,7 @@ void MainWindow::readActivity()
             readActivity();
         });
     }
+    static_cast<ActivityFilter *>(activityProxy)->updateOrder();
     updateActivityControls();
 }
 
@@ -2310,8 +2441,12 @@ void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
     menu.addAction(tr("Copy column"), this, [this, view, column = index.column()] {
         copyColumn(view, column);
     });
-    if (view == table)
+    if (view == table) {
         addConnectionFilterActions(menu, index);
+        const QString pid = index.siblingAtColumn(6).data().toString();
+        const QString name = index.siblingAtColumn(7).data().toString();
+        menu.addAction(tr("Process details..."), this, [this, pid, name] { showProcessDetails(pid, name); });
+    }
     const auto text = index.data().toString();
     QStringList addresses;
     if (view == dnsTable && index.column() == 6) {
@@ -2338,6 +2473,70 @@ void MainWindow::contextMenu(QAbstractItemView *view, const QPoint &position)
         }
     }
     menu.exec(view->viewport()->mapToGlobal(position));
+}
+
+void MainWindow::showProcessDetails(const QString &pidText, const QString &name)
+{
+    bool valid = false;
+    const uint pid = pidText.toUInt(&valid);
+    QStringList lines{tr("Connection snapshot process: %1")
+                          .arg(name.isEmpty() ? tr("Unknown") : name),
+                      tr("Snapshot PID: %1").arg(valid && pid ? pidText : tr("Unknown")),
+                      tr("Live /proc details are not verified as the snapshot owner. PIDs can be reused.")};
+    if (valid && pid) {
+        const QString path = QStringLiteral("/proc/%1/").arg(pid);
+        auto startTicks = [&path]() -> QByteArray {
+            QFile stat(path + QStringLiteral("stat"));
+            if (!stat.open(QIODevice::ReadOnly))
+                return {};
+            const QByteArray data = stat.read(16384);
+            const int end = data.lastIndexOf(')');
+            if (end < 0)
+                return {};
+            const QList<QByteArray> fields = data.mid(end + 1).simplified().split(' ');
+            return fields.size() > 19 ? fields[19] : QByteArray();
+        };
+        const QByteArray before = startTicks();
+        const QFileInfo processDir(path);
+        const QString executable = QFileInfo(path + QStringLiteral("exe")).symLinkTarget();
+        QFile commandFile(path + QStringLiteral("cmdline"));
+        QString command;
+        if (commandFile.open(QIODevice::ReadOnly)) {
+            QByteArray contents = commandFile.read(16384);
+            contents.replace('\0', ' ');
+            command = QString::fromLocal8Bit(contents).trimmed();
+        }
+        bool ticksOk = false;
+        const qulonglong ticks = before.toULongLong(&ticksOk);
+        const long ticksPerSecond = sysconf(_SC_CLK_TCK);
+        qint64 bootTime = 0;
+        QFile systemStat(QStringLiteral("/proc/stat"));
+        if (systemStat.open(QIODevice::ReadOnly)) {
+            QByteArray line;
+            while (!(line = systemStat.readLine()).isEmpty()) {
+                if (line.startsWith("btime ")) {
+                    bootTime = line.mid(6).trimmed().toLongLong();
+                    break;
+                }
+            }
+        }
+        if (before.isEmpty() || before != startTicks()) {
+            lines << tr("Live process details unavailable or the PID changed while reading.");
+        } else {
+            const QString unknown = tr("Unknown");
+            lines << tr("Executable: %1").arg(executable.isEmpty() ? unknown : executable)
+                  << tr("User: %1").arg(processDir.owner().isEmpty() ? unknown : processDir.owner())
+                  << tr("Command line: %1").arg(command.isEmpty() ? unknown : command)
+                  << tr("Started: %1").arg(ticksOk && ticksPerSecond > 0 && bootTime > 0
+                          ? QDateTime::fromSecsSinceEpoch(bootTime + ticks / ticksPerSecond).toString(Qt::ISODate)
+                          : unknown);
+        }
+    } else {
+        lines << tr("Live process details unavailable.");
+    }
+    processDetailsText->setPlainText(lines.join(QLatin1Char('\n')));
+    processDetailsDock->show();
+    processDetailsDock->raise();
 }
 
 void MainWindow::addConnectionFilterActions(QMenu &menu, const QModelIndex &index)

@@ -3,6 +3,7 @@
 #include "csv.h"
 #include "installer.h"
 #include "registration.h"
+#include "security.h"
 #include "theme.h"
 
 #include <QAbstractItemModel>
@@ -10,6 +11,7 @@
 #include <QAction>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QDockWidget>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QHostInfo>
@@ -22,6 +24,7 @@
 #include <QStandardItemModel>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QDBusConnection>
 #include <QDBusVariant>
@@ -30,12 +33,14 @@
 #include <QTextBrowser>
 #include <QTreeView>
 #include <QPushButton>
+#include <QPlainTextEdit>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
 #include <QNetworkInterface>
 #include <QTimer>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QtTest>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -52,6 +57,23 @@ public slots:
     }
 signals:
     void SettingChanged(const QString &group, const QString &key, const QDBusVariant &value);
+};
+
+class FakeNotifications : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.Notifications")
+public:
+    int calls = 0;
+    QString body;
+public slots:
+    uint Notify(const QString &, uint, const QString &, const QString &, const QString &text,
+                const QStringList &, const QVariantMap &, int)
+    {
+        ++calls;
+        body = text;
+        return 1;
+    }
 };
 
 class UiTest : public QObject
@@ -164,11 +186,17 @@ private slots:
         auto *udp = window.findChild<QAction *>(QStringLiteral("activityProtocolUDP"));
         auto *icmp6 = window.findChild<QAction *>(QStringLiteral("activityProtocolICMPv6"));
         auto *exclusions = window.findChild<QLineEdit *>(QStringLiteral("activityExclusions"));
+        auto *group = window.findChild<QCheckBox *>(QStringLiteral("activityGroupByProcess"));
         auto *start = window.findChild<QPushButton *>(QStringLiteral("activityStart"));
         auto *clear = window.findChild<QPushButton *>(QStringLiteral("activityClear"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("activityStatus"));
+        auto *health = window.findChild<QLabel *>(QStringLiteral("activityHealth"));
+        auto *exportVisible = window.findChild<QAction *>(QStringLiteral("activityExportVisible"));
+        auto *exportSelected = window.findChild<QAction *>(QStringLiteral("activityExportSelected"));
         auto *monitor = window.findChild<QProcess *>(QStringLiteral("activityMonitor"));
-        QVERIFY(table && tcp && udp && icmp6 && exclusions && start && clear && status && monitor);
+        QVERIFY(table && tcp && udp && icmp6 && exclusions && group && start && clear && status && health &&
+                exportVisible && exportSelected && monitor);
+        QCOMPARE(health->text(), QStringLiteral("Stopped"));
         QVERIFY(!start->isChecked());
         {
             const QSignalBlocker blocker(start);
@@ -192,7 +220,84 @@ private slots:
              "\"remotePort\":0,\"direction\":\"sent\",\"durationNs\":0}");
         QTRY_COMPARE(table->model()->rowCount(), 4);
         QVERIFY(status->text().contains(QStringLiteral("4 matching")));
-        QCOMPARE(table->model()->index(0, 7).data().toString(), QStringLiteral("5000.0 ms"));
+        QCOMPARE(health->text(), QStringLiteral("Active"));
+        QCOMPARE(table->model()->index(0, 3).data().toString(), QStringLiteral("odd,name"));
+        QCOMPARE(table->model()->index(3, 7).data().toString(), QStringLiteral("5000.0 ms"));
+        group->setChecked(true);
+        send("{\"event\":\"activity\",\"protocol\":\"TCP\",\"pid\":42,\"process\":\"curl\","
+             "\"local\":\"127.0.0.1\",\"remote\":\"127.0.0.1\",\"localPort\":1235,"
+             "\"remotePort\":80,\"direction\":\"attempt\",\"durationNs\":1000000000}");
+        QTRY_COMPARE(table->model()->rowCount(), 5);
+        QCOMPARE(table->model()->index(0, 3).data().toString(), QStringLiteral("curl"));
+        QCOMPARE(table->model()->index(0, 7).data().toString(), QStringLiteral("1000.0 ms"));
+        QCOMPARE(table->model()->index(1, 7).data().toString(), QStringLiteral("5000.0 ms"));
+        QCOMPARE(table->model()->index(2, 3).data().toString(), QStringLiteral("odd,name"));
+        table->selectAll();
+        const QModelIndex clicked = table->model()->index(0, 3);
+        table->scrollTo(clicked);
+        const QPoint position = table->visualRect(clicked).center();
+        QCOMPARE(table->indexAt(position), clicked);
+        const auto copy = [&](const QString &label) {
+            bool triggered = false;
+            QTimer::singleShot(0, &window, [&] {
+                if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                    for (auto *action : menu->actions()) {
+                        if (action->text() == label) {
+                            action->trigger();
+                            triggered = true;
+                            break;
+                        }
+                    }
+                    menu->close();
+                }
+            });
+            QContextMenuEvent event(QContextMenuEvent::Mouse, position, table->viewport()->mapToGlobal(position));
+            QApplication::sendEvent(table->viewport(), &event);
+            return triggered;
+        };
+        QStringList rows;
+        for (int row = 0; row < table->model()->rowCount(); ++row) {
+            QStringList fields;
+            for (int column = 0; column < table->model()->columnCount(); ++column)
+                fields << table->model()->index(row, column).data().toString();
+            rows << fields.join(QLatin1Char('\t'));
+        }
+        QVERIFY(copy(QStringLiteral("Copy selected rows")));
+        QCOMPARE(QApplication::clipboard()->text(), rows.join(QLatin1Char('\n')));
+        QVERIFY(copy(QStringLiteral("Copy column")));
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("curl\ncurl\nodd,name\nUnknown\nping"));
+        QTemporaryDir exportDir;
+        QVERIFY(exportDir.isValid());
+        table->selectionModel()->select(table->model()->index(0, 0),
+                                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        const auto exportTo = [&](QAction *action, const QString &path) {
+            bool found = false;
+            QTimer::singleShot(0, &window, [&] {
+                if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                    found = true;
+                    dialog->selectFile(path);
+                    QMetaObject::invokeMethod(dialog, "accept");
+                }
+            });
+            action->trigger();
+            return found;
+        };
+        const QString selectedPath = exportDir.filePath(QStringLiteral("selected.txt"));
+        QVERIFY(exportTo(exportSelected, selectedPath));
+        QFile selectedFile(selectedPath);
+        QVERIFY(selectedFile.open(QIODevice::ReadOnly));
+        const QList<QByteArray> selectedLines = selectedFile.readAll().trimmed().split('\n');
+        QCOMPARE(selectedLines.size(), 2);
+        QCOMPARE(QString::fromUtf8(selectedLines[1]), rows[0]);
+        const QString visiblePath = exportDir.filePath(QStringLiteral("visible.txt"));
+        QVERIFY(exportTo(exportVisible, visiblePath));
+        QFile visibleFile(visiblePath);
+        QVERIFY(visibleFile.open(QIODevice::ReadOnly));
+        QCOMPARE(visibleFile.readAll().trimmed().split('\n').size(), 6);
+        group->setChecked(false);
+        QCOMPARE(table->model()->index(0, 7).data().toString(), QStringLiteral("1000.0 ms"));
+        QCOMPARE(table->model()->index(1, 3).data().toString(), QStringLiteral("odd,name"));
+        group->setChecked(true);
         tcp->setChecked(false);
         udp->setChecked(false);
         icmp6->setChecked(false);
@@ -203,6 +308,7 @@ private slots:
         QVERIFY(status->text().contains(QStringLiteral("1 matching")));
         send("{\"event\":\"loss\",\"kernel\":2,\"pending\":1}");
         QTRY_VERIFY(status->text().contains(QStringLiteral("alerts may be incomplete")));
+        QCOMPARE(health->text(), QStringLiteral("Warning: incomplete"));
         clear->click();
         QCOMPARE(table->model()->rowCount(), 0);
         QVERIFY(status->text().contains(QStringLiteral("alerts may be incomplete")));
@@ -224,6 +330,7 @@ private slots:
         QCOMPARE(restored.findChild<QLineEdit *>(QStringLiteral("activityExclusions"))->text(),
                  QStringLiteral("ping, curl, odd\\,name"));
         QVERIFY(!restored.findChild<QAction *>(QStringLiteral("activityProtocolTCP"))->isChecked());
+        QVERIFY(restored.findChild<QCheckBox *>(QStringLiteral("activityGroupByProcess"))->isChecked());
         QVERIFY(restored.findChild<QAction *>(QStringLiteral("activityProtocolICMP"))->isChecked());
         QVERIFY(!restored.findChild<QPushButton *>(QStringLiteral("activityStart"))->isChecked());
     }
@@ -351,6 +458,274 @@ private slots:
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("alpha.example\tfalkon\nbeta.example\tresolver"));
         QVERIFY(copy(QStringLiteral("Copy column")));
         QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("falkon\nresolver"));
+    }
+
+    void connectionsProcessDetailsShowUnverifiedLiveInformation()
+    {
+        QStandardItemModel model(1, 11);
+        model.setItem(0, 6, new QStandardItem(QString::number(getpid())));
+        model.setItem(0, 7, new QStandardItem(QStringLiteral("snapshot-name")));
+        MainWindow window;
+        auto *table = window.findChild<QTableView *>(QStringLiteral("connections"));
+        auto *dock = window.findChild<QDockWidget *>(QStringLiteral("processDetailsDock"));
+        auto *details = window.findChild<QPlainTextEdit *>(QStringLiteral("processDetailsText"));
+        QVERIFY(table && dock && details);
+        table->setModel(&model);
+        window.show();
+        const QModelIndex index = model.index(0, 0);
+        const QPoint position = table->visualRect(index).center();
+        QCOMPARE(table->indexAt(position), index);
+        bool triggered = false;
+        QTimer::singleShot(0, &window, [&] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                for (auto *action : menu->actions()) {
+                    if (action->text() == QStringLiteral("Process details...")) {
+                        action->trigger();
+                        triggered = true;
+                        break;
+                    }
+                }
+                menu->close();
+            }
+        });
+        QContextMenuEvent event(QContextMenuEvent::Mouse, position, table->viewport()->mapToGlobal(position));
+        QApplication::sendEvent(table->viewport(), &event);
+        QVERIFY(triggered);
+        QVERIFY(dock->isVisible());
+        const QString text = details->toPlainText();
+        QVERIFY(text.contains(QStringLiteral("snapshot-name")));
+        QVERIFY(text.contains(QStringLiteral("PIDs can be reused")));
+        QVERIFY(text.contains(QStringLiteral("Executable: /")));
+        QVERIFY(text.contains(QStringLiteral("Started: 20")));
+    }
+
+    void securityBaselinePersistsAndRejectsUnknownOwners()
+    {
+        QSettings settings;
+        security::Baseline baseline;
+        security::Observation outbound{QStringLiteral("outbound"), QStringLiteral("browser"),
+            QStringLiteral("TCP"), QStringLiteral("8.8.8.8"), 443, 42};
+        QVERIFY(!baseline.contains(outbound));
+        QVERIFY(baseline.remember(outbound));
+        QVERIFY(baseline.contains(outbound));
+        outbound.pid = 99;
+        QVERIFY(baseline.contains(outbound));
+        outbound.port = 80;
+        QVERIFY(!baseline.contains(outbound));
+        outbound.pid = 0;
+        QVERIFY(!baseline.remember(outbound));
+        baseline.advance(299999);
+        QVERIFY(baseline.learning());
+        baseline.advance(1);
+        QVERIFY(!baseline.learning());
+        baseline.advance(1000000);
+        QCOMPARE(baseline.learningMs, security::Baseline::learningDuration);
+        baseline.save(settings);
+        security::Baseline restored;
+        QVERIFY(restored.load(settings));
+        QCOMPARE(restored.known, baseline.known);
+        QCOMPARE(restored.learningMs, baseline.learningMs);
+        settings.setValue(QStringLiteral("security/known"), QStringList{QStringLiteral("invalid")});
+        QVERIFY(!restored.load(settings));
+    }
+
+    void securityOverviewReadsOutboundAndSeedsListeners()
+    {
+        QSettings settings;
+        settings.setValue(QStringLiteral("security/learningMs"), security::Baseline::learningDuration);
+        security::Overview overview([] { return true; });
+        overview.show();
+        auto *monitor = overview.findChild<QProcess *>(QStringLiteral("securityMonitor"));
+        auto *start = overview.findChild<QPushButton *>(QStringLiteral("securityStart"));
+        auto *table = overview.findChild<QTableView *>(QStringLiteral("securityAlerts"));
+        auto *health = overview.findChild<QLabel *>(QStringLiteral("securityHealth"));
+        QVERIFY(monitor && start && table && health);
+        QVERIFY(!start->isChecked());
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        monitor->start(QStringLiteral("/bin/cat"));
+        QVERIFY(monitor->waitForStarted());
+        auto send = [monitor](const QByteArray &line) { monitor->write(line + '\n'); };
+        send("{\"event\":\"ready\"}");
+        send("{\"event\":\"outbound\",\"protocol\":\"TCP\",\"process\":\"browser\",\"pid\":42,"
+             "\"local\":\"192.168.1.2\",\"localPort\":5555,\"remote\":\"8.8.8.8\",\"remotePort\":443}");
+        QTRY_COMPARE(table->model()->rowCount(), 1);
+        QCOMPARE(table->model()->index(0, 1).data().toString(), QStringLiteral("Outbound"));
+        send("{\"event\":\"outbound\",\"protocol\":\"TCP\",\"process\":\"browser\",\"pid\":42,"
+             "\"local\":\"192.168.1.2\",\"localPort\":5556,\"remote\":\"8.8.8.8\",\"remotePort\":443}");
+        send("{\"event\":\"outbound\",\"protocol\":\"UDP\",\"process\":\"browser\",\"pid\":42,"
+             "\"local\":\"192.168.1.2\",\"localPort\":5556,\"remote\":\"127.0.0.1\",\"remotePort\":53}");
+        QTest::qWait(30);
+        QCOMPARE(table->model()->rowCount(), 1);
+        const QStringList existing{QStringLiteral("tcp"), QStringLiteral("0.0.0.0"), QStringLiteral("1234"),
+            QStringLiteral("LISTEN"), QStringLiteral("0.0.0.0"), QStringLiteral("*"),
+            QStringLiteral("42"), QStringLiteral("server"), QString()};
+        overview.observeListeners({existing}, true);
+        QCOMPARE(table->model()->rowCount(), 1);
+        QStringList changed = existing;
+        changed[2] = QStringLiteral("1235");
+        overview.observeListeners({changed}, false);
+        QCOMPARE(table->model()->rowCount(), 1);
+        QVERIFY(health->text().contains(QStringLiteral("snapshot incomplete")));
+        overview.observeListeners({changed}, true);
+        QCOMPARE(table->model()->rowCount(), 2);
+        QCOMPARE(table->model()->index(0, 1).data().toString(), QStringLiteral("Listener"));
+        const QPoint point = table->visualRect(table->model()->index(0, 0)).center();
+        bool marked = false;
+        QTimer::singleShot(0, &overview, [&] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                for (QAction *action : menu->actions())
+                    if (action->text() == QStringLiteral("Mark selected as known")) {
+                        action->trigger();
+                        marked = true;
+                    }
+                menu->close();
+            }
+        });
+        QContextMenuEvent event(QContextMenuEvent::Mouse, point, table->viewport()->mapToGlobal(point));
+        QApplication::sendEvent(table->viewport(), &event);
+        QVERIFY(marked);
+        QCOMPARE(table->model()->rowCount(), 1);
+        overview.observeListeners({changed}, true);
+        QCOMPARE(table->model()->rowCount(), 1);
+        send("{\"event\":\"loss\",\"kernel\":1,\"pending\":0}");
+        QTRY_VERIFY(health->text().contains(QStringLiteral("Lost events")));
+        overview.stop();
+        QVERIFY(!start->isChecked());
+        security::Baseline restored;
+        QSettings saved;
+        QVERIFY(restored.load(saved));
+        QCOMPARE(restored.known.size(), 2);
+    }
+
+    void securityLearningPausesAndMalformedEventsStopMonitoring()
+    {
+        QSettings prefs;
+        prefs.setValue(QStringLiteral("security/learningMs"), security::Baseline::learningDuration - 1000);
+        security::Overview overview([] { return true; });
+        auto *monitor = overview.findChild<QProcess *>(QStringLiteral("securityMonitor"));
+        auto *start = overview.findChild<QPushButton *>(QStringLiteral("securityStart"));
+        auto *health = overview.findChild<QLabel *>(QStringLiteral("securityHealth"));
+        auto *table = overview.findChild<QTableView *>(QStringLiteral("securityAlerts"));
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        monitor->start(QStringLiteral("/bin/cat"));
+        QVERIFY(monitor->waitForStarted());
+        monitor->write("{\"event\":\"ready\"}\n"
+                       "{\"event\":\"outbound\",\"protocol\":\"TCP\",\"process\":\"browser\",\"pid\":42,"
+                       "\"local\":\"192.168.1.2\",\"localPort\":5555,\"remote\":\"8.8.8.8\",\"remotePort\":443}\n"
+                       "{\"event\":\"warning\",\"message\":\"missing hook\"}\n");
+        QTRY_VERIFY(health->text().contains(QStringLiteral("Learning paused")));
+        QTest::qWait(1200);
+        QCOMPARE(table->model()->rowCount(), 0);
+        overview.stop();
+        security::Baseline restored;
+        QSettings saved;
+        QVERIFY(restored.load(saved));
+        QVERIFY(restored.learning());
+        QCOMPARE(restored.known.size(), 1);
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        monitor->start(QStringLiteral("/bin/cat"));
+        QVERIFY(monitor->waitForStarted());
+        monitor->write("{\"event\":\"ready\"}\n{\"event\":\"outbound\",\"protocol\":\"TCP\"}\n");
+        QTRY_VERIFY(!start->isChecked());
+        QVERIFY(health->text().contains(QStringLiteral("Invalid outbound")));
+    }
+
+    void securityNotificationsAreOptInAndRateLimited()
+    {
+        auto bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected() || !bus.registerService(QStringLiteral("org.freedesktop.Notifications")))
+            QSKIP("Requires a private D-Bus session without a notification service");
+        FakeNotifications service;
+        QVERIFY(bus.registerObject(QStringLiteral("/org/freedesktop/Notifications"), &service,
+                                   QDBusConnection::ExportAllSlots));
+        QSettings prefs;
+        prefs.setValue(QStringLiteral("security/learningMs"), security::Baseline::learningDuration);
+        {
+            security::Overview overview([] { return true; });
+            auto *monitor = overview.findChild<QProcess *>(QStringLiteral("securityMonitor"));
+            auto *start = overview.findChild<QPushButton *>(QStringLiteral("securityStart"));
+            {
+                const QSignalBlocker blocker(start);
+                start->setChecked(true);
+            }
+            monitor->start(QStringLiteral("/bin/cat"));
+            QVERIFY(monitor->waitForStarted());
+            monitor->write("{\"event\":\"ready\"}\n"
+                           "{\"event\":\"outbound\",\"protocol\":\"TCP\",\"process\":\"browser\",\"pid\":42,"
+                           "\"local\":\"192.168.1.2\",\"localPort\":5555,\"remote\":\"8.8.8.8\",\"remotePort\":443}\n");
+            QTest::qWait(1200);
+            QCOMPARE(service.calls, 0);
+            overview.stop();
+        }
+        prefs.setValue(QStringLiteral("security/notifications"), true);
+        {
+            security::Overview overview([] { return true; });
+            auto *monitor = overview.findChild<QProcess *>(QStringLiteral("securityMonitor"));
+            auto *start = overview.findChild<QPushButton *>(QStringLiteral("securityStart"));
+            {
+                const QSignalBlocker blocker(start);
+                start->setChecked(true);
+            }
+            monitor->start(QStringLiteral("/bin/cat"));
+            QVERIFY(monitor->waitForStarted());
+            monitor->write("{\"event\":\"ready\"}\n"
+                           "{\"event\":\"outbound\",\"protocol\":\"TCP\",\"process\":\"browser\",\"pid\":42,"
+                           "\"local\":\"192.168.1.2\",\"localPort\":5555,\"remote\":\"8.8.8.8\",\"remotePort\":443}\n");
+            QTRY_COMPARE(service.calls, 1);
+            QVERIFY(!service.body.contains(QStringLiteral("8.8.8.8")));
+            QVERIFY(!service.body.contains(QStringLiteral("browser")));
+            monitor->write("{\"event\":\"outbound\",\"protocol\":\"TCP\",\"process\":\"browser\",\"pid\":42,"
+                           "\"local\":\"192.168.1.2\",\"localPort\":5555,\"remote\":\"1.1.1.1\",\"remotePort\":443}\n");
+            QTest::qWait(1200);
+            QCOMPARE(service.calls, 1);
+            overview.stop();
+        }
+        bus.unregisterObject(QStringLiteral("/org/freedesktop/Notifications"));
+        bus.unregisterService(QStringLiteral("org.freedesktop.Notifications"));
+    }
+
+    void securitySettingsCanDisablePersistentStorage()
+    {
+        QSettings prefs;
+        security::Baseline baseline;
+        QVERIFY(baseline.remember({QStringLiteral("outbound"), QStringLiteral("browser"),
+            QStringLiteral("TCP"), QStringLiteral("8.8.8.8"), 443, 42}));
+        baseline.save(prefs);
+        security::Overview overview([] { return true; });
+        auto *settings = overview.findChild<QPushButton *>(QStringLiteral("securitySettings"));
+        QVERIFY(settings);
+        bool changed = false;
+        QTimer::singleShot(0, &overview, [&] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                auto *persistent = dialog->findChild<QCheckBox *>(QStringLiteral("securityPersistent"));
+                auto *retention = dialog->findChild<QSpinBox *>(QStringLiteral("securityRetention"));
+                if (persistent && retention) {
+                    persistent->setChecked(false);
+                    retention->setValue(2);
+                    changed = true;
+                    dialog->accept();
+                } else {
+                    dialog->reject();
+                }
+            }
+        });
+        settings->click();
+        QVERIFY(changed);
+        QSettings saved;
+        QVERIFY(!saved.contains(QStringLiteral("security/known")));
+        QCOMPARE(saved.value(QStringLiteral("security/retentionHours")).toInt(), 2);
+        QVERIFY(!saved.value(QStringLiteral("security/persistent")).toBool());
+        auto *health = overview.findChild<QLabel *>(QStringLiteral("securityHealth"));
+        QVERIFY(health->text().contains(QStringLiteral("1 known entries")));
     }
 
     void dnsHistoryWhoisOffersOnlyPublicAnswers()
@@ -702,8 +1077,14 @@ private slots:
         QVERIFY(qApp->palette().color(QPalette::Window).lightness() < 128);
         theme->setPreference(QStringLiteral("light"));
         QVERIFY(qApp->palette().color(QPalette::Window).lightness() >= 128);
+        QCOMPARE(qApp->palette().color(QPalette::Base), QColor(QStringLiteral("#ffffff")));
+        QCOMPARE(qApp->palette().color(QPalette::Text), QColor(QStringLiteral("#1f2328")));
+        QCOMPARE(qApp->palette().color(QPalette::Highlight), QColor(QStringLiteral("#0969da")));
         theme->setPreference(QStringLiteral("dark"));
         QVERIFY(qApp->palette().color(QPalette::Window).lightness() < 128);
+        QCOMPARE(qApp->palette().color(QPalette::Base), QColor(QStringLiteral("#0d1117")));
+        QCOMPARE(qApp->palette().color(QPalette::Text), QColor(QStringLiteral("#e6edf3")));
+        QCOMPARE(qApp->palette().color(QPalette::Highlight), QColor(QStringLiteral("#1f6feb")));
         theme->setPreference(QStringLiteral("system"));
         QVERIFY(QMetaObject::invokeMethod(theme, "settingChanged", Qt::DirectConnection,
                                          Q_ARG(QString, QStringLiteral("org.freedesktop.appearance")),
@@ -721,10 +1102,13 @@ private slots:
         QVERIFY(theme && filter);
         filter->setText(QStringLiteral("search"));
         theme->setPreference(QStringLiteral("dark"));
-        QTRY_COMPARE(filter->palette().color(QPalette::Text), QColor(Qt::white));
+        QTRY_COMPARE(filter->palette().color(QPalette::Text), qApp->palette().color(QPalette::Text));
+        QCOMPARE(filter->palette().color(QPalette::Base), qApp->palette().color(QPalette::Base));
         QVERIFY(filter->palette().color(QPalette::Base).lightness() < 128);
         theme->setPreference(QStringLiteral("light"));
         QTRY_VERIFY(filter->palette().color(QPalette::Text).lightness() < 128);
+        QCOMPARE(filter->palette().color(QPalette::Text), qApp->palette().color(QPalette::Text));
+        QCOMPARE(filter->palette().color(QPalette::Base), qApp->palette().color(QPalette::Base));
         QVERIFY(filter->palette().color(QPalette::Base).lightness() >= 128);
     }
 

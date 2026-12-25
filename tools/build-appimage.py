@@ -110,7 +110,7 @@ def main():
         raise ValueError("Desktop entry must contain one [Desktop Entry] and no X-AppImage-Version")
     desktop = desktop.replace("[Desktop Entry]\n", f"[Desktop Entry]\nX-AppImage-Version={version}\n", 1)
     (appdir / "netactview-qt.desktop").write_text(desktop, encoding="utf-8")
-    shutil.copy2(root / "legacy/data/netactview.png", appdir / "netactview-qt.png")
+    shutil.copy2(root / "data/icons/netactview-qt.png", appdir / "netactview-qt.png")
     shutil.copy2(root / "legacy/COPYING", appdir / "COPYING")
     translations = args.binary.resolve().parent / "locale"
     if not translations.is_dir():

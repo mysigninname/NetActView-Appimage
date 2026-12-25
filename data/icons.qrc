@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file alias="netactview-qt.png">icons/netactview-qt.png</file>
+    </qresource>
+</RCC>

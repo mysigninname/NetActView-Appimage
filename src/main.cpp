@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QIcon>
 #include <QMessageBox>
 #include <QSslSocket>
 #include <QTranslator>
@@ -41,6 +42,7 @@ int main(int argc, char **argv)
     }
     std::setlocale(LC_ALL, "");
     QApplication app(argc, argv);
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/netactview-qt.png")));
     app.setApplicationName("Net Activity Viewer");
     app.setApplicationVersion(QStringLiteral(NETACTVIEW_VERSION));
     app.setOrganizationName("NetactView");

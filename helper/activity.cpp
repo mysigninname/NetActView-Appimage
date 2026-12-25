@@ -3,6 +3,7 @@
 #include "activity_tracker.h"
 #include "bandwidth_json.h"
 #include "monitor_security.h"
+#include "security_event.h"
 
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
@@ -50,6 +51,7 @@ bool sendLine(const std::string &line)
 
 class Monitor {
 public:
+    explicit Monitor(bool security) : securityMode(security) {}
     bool open(std::string &error);
     bool consume();
     bool reportLoss();
@@ -60,6 +62,7 @@ public:
 private:
     static int callback(void *context, void *data, size_t size);
     bool output(const activity::Record &record);
+    bool outputSecurity(const activity_event &event);
 
     std::unique_ptr<bpf_object, decltype(&bpf_object__close)> object{nullptr, bpf_object__close};
     std::vector<std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>> links;
@@ -68,6 +71,7 @@ private:
     int lostFd = -1;
     uint64_t reportedKernelLoss = 0, reportedTrackerLoss = 0;
     std::string missingHooks;
+    bool securityMode;
 };
 
 bool Monitor::open(std::string &error)
@@ -91,6 +95,16 @@ bool Monitor::open(std::string &error)
     }
     bpf_program *program;
     bpf_object__for_each_program(program, object.get()) {
+        const std::string name = bpf_program__name(program);
+        if (securityMode && name != "tcp_state" &&
+            name.rfind("tcp_v4_connect_", 0) != 0 && name.rfind("tcp_v6_connect_", 0) != 0 &&
+            name != "trace_udp_sendmsg" && name != "trace_udpv6_sendmsg") {
+            if (bpf_program__set_autoload(program, false)) {
+                error = "Cannot disable unused security hooks.";
+                return false;
+            }
+            continue;
+        }
         const char *section = bpf_program__section_name(program);
         const bool entry = std::strncmp(section, "fentry/", 7) == 0;
         const bool exit = std::strncmp(section, "fexit/", 6) == 0;
@@ -100,7 +114,6 @@ bool Monitor::open(std::string &error)
         const btf_type *func = id > 0 ? btf__type_by_id(btf.get(), id) : nullptr;
         const btf_type *prototype = func ? btf__type_by_id(btf.get(), func->type) : nullptr;
         const int args = prototype && btf_is_func_proto(prototype) ? btf_vlen(prototype) : -1;
-        const std::string name = bpf_program__name(program);
         bool supported = args >= 0;
         if (name.rfind("accepted_owner_", 0) == 0) {
             supported = args >= 2 && args <= 4 && name == "accepted_owner_" + std::to_string(args);
@@ -129,7 +142,7 @@ bool Monitor::open(std::string &error)
         return false;
     }
     const uint32_t zero = 0;
-    const Config config{static_cast<uint32_t>(netns.st_ino), 0,
+    const Config config{static_cast<uint32_t>(netns.st_ino), securityMode ? 1u : 0u,
                         static_cast<uint64_t>(pidns.st_dev), static_cast<uint64_t>(pidns.st_ino)};
     const int settings = bpf_object__find_map_fd_by_name(object.get(), "settings");
     lostFd = bpf_object__find_map_fd_by_name(object.get(), "lost");
@@ -165,8 +178,28 @@ int Monitor::callback(void *context, void *data, size_t size)
     if (event.kind < ACTIVITY_TCP_START || event.kind > ACTIVITY_TCP_ESTABLISHED ||
         (event.kind != ACTIVITY_DATAGRAM && !event.socket))
         return -EPROTO;
+    if (monitor.securityMode)
+        return !activity::isOutboundSecurityEvent(event) || monitor.outputSecurity(event) ? 0 : -EIO;
     const auto record = monitor.tracker.apply(event);
     return !record || monitor.output(*record) ? 0 : -EIO;
+}
+
+bool Monitor::outputSecurity(const activity_event &event)
+{
+    if (event.family != AF_INET && event.family != AF_INET6) return false;
+    char local[INET6_ADDRSTRLEN], remote[INET6_ADDRSTRLEN];
+    if (!inet_ntop(event.family, event.local, local, sizeof local) ||
+        !inet_ntop(event.family, event.remote, remote, sizeof remote))
+        return false;
+    const std::string name(event.owner.comm, strnlen(event.owner.comm, sizeof event.owner.comm));
+    return sendLine("{\"event\":\"outbound\",\"protocol\":" +
+                    bandwidth_json::string(event.protocol == IPPROTO_TCP ? "TCP" : "UDP", 16) +
+                    ",\"pid\":" + std::to_string(event.owner.pid) +
+                    ",\"process\":" + bandwidth_json::string(name.c_str(), 16) +
+                    ",\"local\":" + bandwidth_json::string(local, INET6_ADDRSTRLEN) +
+                    ",\"remote\":" + bandwidth_json::string(remote, INET6_ADDRSTRLEN) +
+                    ",\"localPort\":" + std::to_string(event.local_port) +
+                    ",\"remotePort\":" + std::to_string(event.remote_port) + "}");
 }
 
 bool Monitor::output(const activity::Record &record)
@@ -221,10 +254,12 @@ int main(int argc, char **argv)
         std::fputs("Activity monitoring must be started by pkexec.\n", stderr);
         return 1;
     }
-    if (argc != 2 || std::strcmp(argv[1], "--monitor") != 0) {
-        std::fputs("Usage: netactview-activity --monitor\n", stderr);
+    if (argc != 2 || (std::strcmp(argv[1], "--monitor") != 0 &&
+                      std::strcmp(argv[1], "--monitor-security") != 0)) {
+        std::fputs("Usage: netactview-activity --monitor|--monitor-security\n", stderr);
         return 1;
     }
+    const bool securityMode = std::strcmp(argv[1], "--monitor-security") == 0;
     char *end = nullptr;
     errno = 0;
     const char *invoker = std::getenv("PKEXEC_UID");
@@ -254,7 +289,7 @@ int main(int argc, char **argv)
         std::fputs("Cannot configure monitor output.\n", stderr);
         return 1;
     }
-    Monitor monitor;
+    Monitor monitor(securityMode);
     std::string error;
     if (!monitor.open(error)) {
         std::fprintf(stderr, "%s\n", error.c_str());

@@ -1,11 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "activity_tracker.h"
+#include "security_event.h"
 
 #undef NDEBUG
 #include <cassert>
 
 int main()
 {
+    activity_event outbound{};
+    outbound.kind = ACTIVITY_TCP_START;
+    outbound.protocol = IPPROTO_TCP;
+    assert(activity::isOutboundSecurityEvent(outbound));
+    outbound.incoming = 1;
+    assert(!activity::isOutboundSecurityEvent(outbound));
+    outbound.incoming = 0;
+    outbound.kind = ACTIVITY_TCP_END;
+    assert(!activity::isOutboundSecurityEvent(outbound));
+    outbound.kind = ACTIVITY_DATAGRAM;
+    outbound.protocol = IPPROTO_UDP;
+    assert(activity::isOutboundSecurityEvent(outbound));
+    outbound.incoming = 1;
+    assert(!activity::isOutboundSecurityEvent(outbound));
+    outbound.incoming = 0;
+    outbound.protocol = IPPROTO_ICMP;
+    assert(!activity::isOutboundSecurityEvent(outbound));
     activity::Tracker tracker;
     activity_event event{};
     event.socket = 42;

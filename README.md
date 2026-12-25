@@ -10,6 +10,7 @@ links directly to feature guides and an About page.
 ## Contents
 
 - [Brief activity alerts](#brief-activity-alerts)
+- [Security overview](#security-overview)
 - [AppImage](#appimage)
 - [Privileged helpers and process details](#privileged-helpers-and-optional-process-details)
 - [Process Bandwidth](#optional-process-bandwidth-monitoring)
@@ -34,6 +35,9 @@ refreshes may not appear, and a process may exit before its details can be
 read. ICMP is not included in this snapshot. The separately authorized
 **Brief activity alerts** monitor in Connections can observe activity between
 snapshots; see [Brief activity alerts](#brief-activity-alerts).
+Right-click a Connections row and choose **Process details** to inspect live
+`/proc` information. The snapshot PID may have been reused; live details are
+not proof that the displayed process owned the socket.
 
 Enable **Edit > Resolve host names** to perform reverse DNS lookups and show
 the Remote Host column. Lookups contact the configured resolver; the optional
@@ -60,8 +64,9 @@ and shows per-process sent and received rates and session totals; see
 
 The color scheme follows the desktop appearance portal when available, with
 a KDE color-configuration fallback. **View > Color scheme** also allows an
-explicit light or dark palette. The bundled palette is not the native Breeze
-widget style and does not reproduce every desktop color.
+explicit light or dark palette. Both use GitHub-inspired neutral surfaces,
+blue selections and readable text. System mode chooses the light or dark
+variant, rather than reproducing the desktop's colors or widget style.
 
 Translations from the original application are reused for matching strings in
 Estonian, Italian, Portuguese, Romanian and Russian; new or unmatched strings
@@ -166,6 +171,9 @@ packets. Unsupported kernel hooks and dropped events are reported in the
 status and mean the list may be incomplete.
 
 Use the protocol menu and comma-separated exclusion list to filter alerts.
+Alerts appear newest first. **Group by process** keeps each process's alerts
+together, with the most recently active process first and its newest alert on top.
+Right-click an alert to copy the selected rows or the clicked column.
 Exclusions match the exact, case-sensitive kernel process name (which may be
 truncated to 15 bytes), not its full path; Unknown owners are never excluded.
 Escape a comma or backslash in a name with a backslash.
@@ -174,6 +182,50 @@ performing the UDP/ICMP operation, not necessarily every process that may later
 share a socket. The list retains at most 4096 records in memory, including
 filtered records, until cleared or the application exits; it is not saved.
 The displayed time is when NetactView received the record.
+Use **Export** to save visible or selected alerts as CSV or text. Exported files
+may contain sensitive network addresses and process names; they are not removed
+automatically. The indicator beside the start button shows whether monitoring
+is stopped, starting, active, or reporting incomplete data.
+
+## Security overview
+
+In **Connections**, press **Start security monitoring** to authorize a separate
+activity-helper session. It is off at startup and does not require brief
+activity monitoring. Outbound events come from TCP SYN_SENT starts and successful
+UDP sends, not inferred snapshot directions. This includes long-lived TCP
+connections and refused TCP attempts reaching SYN_SENT, but not attempts failing
+before that state. Only public remote addresses produce outbound alerts.
+TCP listeners come from periodic Connections snapshots; short-lived listeners
+may be missed. These observations do not determine firewall exposure and do
+not block traffic or prove malicious activity.
+
+The first five minutes of healthy capture learn observed outbound destinations.
+The first complete listener snapshot seeds existing known-owner listeners.
+After learning, first-seen process-name/protocol/address/port combinations
+produce alerts; new listeners can alert immediately after initial seeding.
+Click **Listeners**, **Outbound**, or **All alerts** to filter the newest-first
+list. Right-click alerts to **Mark selected as known**. Unknown owners cannot
+be marked known or silently learned. Process names can be truncated to 15 bytes
+or spoofed; a known name or endpoint is **not** a trusted executable identity.
+
+**Settings** controls local baseline persistence, opt-in desktop notifications
+and alert retention (1–168 hours, default 24). Persistence is enabled by default
+but does not capture anything until monitoring is authorized. The baseline
+stores up to 8192 SHA-256 hashes of observation tuples, including learning
+progress, in application settings; hashes are not encryption. Turning persistence
+off deletes the saved baseline but keeps the current in-memory baseline.
+**Reset baseline and restart learning** forgets known entries and alerts.
+Notifications contain only an aggregate count, no process or endpoint details,
+and are limited to one per minute after learning. An unavailable notification
+service disables notifications with a visible warning.
+
+Alerts are held only in memory (maximum 1024), with up to 4096 deduplication
+entries during the retention window. Capacity limits, unsupported hooks,
+dropped events, missing listeners, authorization failures and storage errors
+are shown in the overview. Event-loss and hook warnings pause learning until
+monitoring is restarted; baseline errors require a reset. The stream observes
+only the application's network namespace, including other users' processes.
+It does not decrypt encrypted DNS or inspect packet contents.
 
 ## AppImage
 
