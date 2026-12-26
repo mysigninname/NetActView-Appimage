@@ -2,6 +2,7 @@
 #include "bandwidth.h"
 #include "bandwidth_json.h"
 
+#include <QLocale>
 #include <cstdlib>
 #include <iostream>
 
@@ -34,6 +35,15 @@ static QByteArray set(int id, const char *name, int pid, unsigned long long sent
 
 int main()
 {
+    const QLocale previousLocale;
+    QLocale::setDefault(QLocale::c());
+    check(bandwidth::formatRate(1023) == QLatin1String("1023 bytes/s"), "rate below kB threshold");
+    check(bandwidth::formatRate(1024) == QLatin1String("1.0 kB/s"), "rate at kB threshold");
+    check(bandwidth::formatRate(1048575) == QLatin1String("1024.0 kB/s"), "rate below MB threshold");
+    check(bandwidth::formatRate(1048576) == QLatin1String("1.0 MB/s"), "rate at MB threshold");
+    check(bandwidth::formatRate(1073741824) == QLatin1String("1.0 GB/s"), "rate at GB threshold");
+    QLocale::setDefault(previousLocale);
+
     check(parse("{\"ready\":true}").kind == bandwidth::Event::Ready, "ready message");
     const auto record = parse(set(7, "/usr/bin/falkon", 4321, 100, 200).constData());
     check(record.kind == bandwidth::Event::Set && record.id == 7 && record.pid == 4321 &&

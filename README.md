@@ -47,8 +47,10 @@ The Socket column shows the kernel socket inode, which can distinguish open
 sockets but may be reused after a socket closes. It does not indicate traffic.
 **Sent to IP** and **Received from IP** show current observed rates for the
 row's process and remote address across all its sockets and ports. Rows sharing
-both repeat the same rates. A green dot indicates activity, a gray dot a
-reported zero, and a dash an unavailable rate. Start Process Bandwidth to
+both repeat the same rates. A red dot indicates sent activity, a green dot
+received activity, a gray dot a reported zero, and a dash an unavailable rate.
+Rates automatically scale from bytes/s to kB/s, MB/s and larger units using
+1024-byte steps. Start Process Bandwidth to
 collect rates on its selected interface. Rates include IP headers and
 retransmissions; incomplete capture or attribution means zero does not prove
 there was no traffic.

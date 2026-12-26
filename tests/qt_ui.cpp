@@ -1113,7 +1113,10 @@ private slots:
                  QStringLiteral("Received: 0 bytes (+0 bytes/s); sent: 0 bytes (+0 bytes/s)."));
         QCOMPARE(stats.update(130, 260, 2000),
                  QStringLiteral("Received: 30 bytes (+15 bytes/s); sent: 60 bytes (+30 bytes/s)."));
-        QCOMPARE(stats.update(1, 2, 3000),
+        QCOMPARE(stats.update(2097282, 4194564, 4000),
+                 QStringLiteral("Received: 2097182 bytes (+%1); sent: 4194364 bytes (+%2).")
+                     .arg(bandwidth::formatRate(1048576), bandwidth::formatRate(2097152)));
+        QCOMPARE(stats.update(1, 2, 5000),
                  QStringLiteral("Received: 0 bytes (+0 bytes/s); sent: 0 bytes (+0 bytes/s)."));
     }
 
@@ -1378,15 +1381,21 @@ private slots:
             pid.toUtf8() + ",\"uid\":0,\"device\":\"lo\",\"sent\":100,\"received\":200,"
             "\"sentRate\":100,\"receivedRate\":200}\n"
             "{\"event\":\"remote\",\"id\":1,\"address\":\"127.0.0.1\",\"sent\":100,"
-            "\"received\":200,\"sentRate\":100,\"receivedRate\":200}\n";
+            "\"received\":200,\"sentRate\":1048576,\"receivedRate\":2097152}\n";
         monitor->acceptOutput(records, false);
         QTRY_VERIFY_WITH_TIMEOUT(table->model()->index(matchingRows().first(), 12)
-                                     .data(Qt::UserRole).toDouble() == 100, 5000);
+                                     .data(Qt::UserRole).toDouble() == 1048576, 5000);
         for (int row : matchingRows()) {
-            QCOMPARE(table->model()->index(row, 12).data(Qt::UserRole).toDouble(), 100.0);
-            QCOMPARE(table->model()->index(row, 13).data(Qt::UserRole).toDouble(), 200.0);
-            QVERIFY(!table->model()->index(row, 12).data(Qt::DecorationRole).value<QIcon>().isNull());
-            QVERIFY(!table->model()->index(row, 13).data(Qt::DecorationRole).value<QIcon>().isNull());
+            const QModelIndex sent = table->model()->index(row, 12);
+            const QModelIndex received = table->model()->index(row, 13);
+            QCOMPARE(sent.data(Qt::UserRole).toDouble(), 1048576.0);
+            QCOMPARE(received.data(Qt::UserRole).toDouble(), 2097152.0);
+            QCOMPARE(sent.data().toString(), bandwidth::formatRate(1048576));
+            QCOMPARE(received.data().toString(), bandwidth::formatRate(2097152));
+            QCOMPARE(sent.data(Qt::DecorationRole).value<QIcon>().pixmap(12, 12).toImage().pixelColor(6, 6),
+                     QColor(200, 45, 45));
+            QCOMPARE(received.data(Qt::DecorationRole).value<QIcon>().pixmap(12, 12).toImage().pixelColor(6, 6),
+                     QColor(35, 155, 80));
         }
         monitor->acceptOutput("{\"event\":\"remote\",\"id\":1,\"address\":\"127.0.0.1\",\"sent\":100,"
                               "\"received\":200,\"sentRate\":0,\"receivedRate\":0}\n", false);

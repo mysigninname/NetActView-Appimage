@@ -414,9 +414,9 @@ QString NetworkStatistics::update(quint64 received, quint64 sent, qint64 now)
         previousSent = sent;
         previousTime = now;
     }
-    return QObject::tr("Received: %1 bytes (+%2 bytes/s); sent: %3 bytes (+%4 bytes/s).")
-        .arg(received - baseReceived).arg(receiveRate, 0, 'f', 0)
-        .arg(sent - baseSent).arg(sendRate, 0, 'f', 0);
+    return QObject::tr("Received: %1 bytes (+%2); sent: %3 bytes (+%4).")
+        .arg(QString::number(received - baseReceived), bandwidth::formatRate(receiveRate),
+             QString::number(sent - baseSent), bandwidth::formatRate(sendRate));
 }
 
 MainWindow::MainWindow()
@@ -2292,18 +2292,19 @@ void MainWindow::updateConnectionTraffic()
                            "on the selected Process Bandwidth interface, including headers and retransmissions. "
                            "Start Process Bandwidth monitoring to collect rates. A dash means no rate is "
                            "available; zero does not prove no traffic occurred.");
-    auto indicator = [](bool active) {
+    auto indicator = [](const QColor &color) {
         QPixmap pixmap(12, 12);
         pixmap.fill(Qt::transparent);
         QPainter painter(&pixmap);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.setPen(Qt::NoPen);
-        painter.setBrush(active ? QColor(35, 155, 80) : QColor(145, 145, 145));
+        painter.setBrush(color);
         painter.drawEllipse(2, 2, 8, 8);
         return QIcon(pixmap);
     };
-    const QIcon activeIcon = indicator(true);
-    const QIcon idleIcon = indicator(false);
+    const QIcon sentIcon = indicator(QColor(200, 45, 45));
+    const QIcon receivedIcon = indicator(QColor(35, 155, 80));
+    const QIcon idleIcon = indicator(QColor(145, 145, 145));
     for (int row = 0; row < model->rowCount(); ++row) {
         const auto *first = model->item(row, 0);
         bool pidOk = false;
@@ -2330,7 +2331,8 @@ void MainWindow::updateConnectionTraffic()
                 item->setData(sort, Qt::UserRole);
             const int state = traffic ? (rate > 0 ? 2 : 1) : 0;
             if (item->data(Qt::UserRole + 3).toInt() != state) {
-                item->setIcon(state == 2 ? activeIcon : state == 1 ? idleIcon : QIcon());
+                item->setIcon(state == 2 ? (col == 12 ? sentIcon : receivedIcon)
+                                         : state == 1 ? idleIcon : QIcon());
                 item->setData(state, Qt::UserRole + 3);
             }
             if (item->toolTip() != tip)
