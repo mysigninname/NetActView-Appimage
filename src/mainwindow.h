@@ -130,6 +130,7 @@ private:
     void bandwidthFailed(const QString &message);
     void updateBandwidthControls();
     void syncBandwidthModel();
+    void updateConnectionTraffic();
     void exportBandwidth();
     void clearBandwidthData();
     void startActivity();

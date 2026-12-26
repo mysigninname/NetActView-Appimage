@@ -43,6 +43,16 @@ Enable **Edit > Resolve host names** to perform reverse DNS lookups and show
 the Remote Host column. Lookups contact the configured resolver; the optional
 Local Host column can be enabled under **View > Columns**.
 
+The Socket column shows the kernel socket inode, which can distinguish open
+sockets but may be reused after a socket closes. It does not indicate traffic.
+**Sent to IP** and **Received from IP** show current observed rates for the
+row's process and remote address across all its sockets and ports. Rows sharing
+both repeat the same rates. A green dot indicates activity, a gray dot a
+reported zero, and a dash an unavailable rate. Start Process Bandwidth to
+collect rates on its selected interface. Rates include IP headers and
+retransmissions; incomplete capture or attribution means zero does not prove
+there was no traffic.
+
 DNS History is opt-in and captures plaintext UDP/TCP port 53 traffic only on a
 user-selected interface. The GUI never requests root privileges directly.
 Capture is kept in memory (4096 rows), and encrypted DNS cannot be decrypted.

@@ -16,6 +16,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QHostInfo>
+#include <QIcon>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMessageBox>
@@ -45,6 +46,7 @@
 #include <QtTest>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 class FakePortal : public QObject
@@ -921,7 +923,8 @@ private slots:
         auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
         auto *status = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
         auto *group = window.findChild<QCheckBox *>(QStringLiteral("bandwidthGroup"));
-        QVERIFY(table && interface && start && status && group);
+        auto *connections = window.findChild<QTableView *>(QStringLiteral("connections"));
+        QVERIFY(table && interface && start && status && group && connections);
         QVERIFY2(start->isEnabled(), qPrintable(status->text()));
         const int loopback = interface->findData(QStringLiteral("lo"));
         QVERIFY(loopback > 0);
@@ -964,11 +967,29 @@ private slots:
         char sink[65536];
         QElapsedTimer elapsed;
         elapsed.start();
-        while (findRow() < 0 && elapsed.elapsed() < 15000) {
+        int matchingConnections = 0;
+        auto observedRates = [&] {
+            matchingConnections = 0;
+            for (int row = 0; row < connections->model()->rowCount(); ++row) {
+                if (connections->model()->index(row, 6).data().toString() != pid ||
+                    connections->model()->index(row, 4).data().toString() != QStringLiteral("127.0.0.1") ||
+                    connections->model()->index(row, 3).data().toString() != QStringLiteral("ESTABLISHED"))
+                    continue;
+                const QModelIndex sent = connections->model()->index(row, 12);
+                const QModelIndex received = connections->model()->index(row, 13);
+                if (sent.data(Qt::UserRole).toDouble() > 0 && received.data(Qt::UserRole).toDouble() > 0 &&
+                    !sent.data(Qt::DecorationRole).value<QIcon>().isNull() &&
+                    !received.data(Qt::DecorationRole).value<QIcon>().isNull())
+                    ++matchingConnections;
+            }
+            return matchingConnections >= 2;
+        };
+        while ((findRow() < 0 || !observedRates()) && elapsed.elapsed() < 15000) {
             QVERIFY(::send(client, payload.constData(), payload.size(), 0) > 0);
             while (::recv(peer, sink, sizeof sink, MSG_DONTWAIT) > 0) {}
             QTest::qWait(50);
         }
+        QVERIFY2(observedRates(), "matching connection rows should display active process-and-IP rates");
         ::close(peer);
         ::close(client);
         ::close(server);
@@ -1280,6 +1301,8 @@ private slots:
         socklen_t length = sizeof(address);
         QCOMPARE(getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length), 0);
         QCOMPARE(listen(fd, 1), 0);
+        struct stat socketStat{};
+        QCOMPARE(fstat(fd, &socketStat), 0);
 
         MainWindow window;
         window.show();
@@ -1287,6 +1310,9 @@ private slots:
         auto *filter = window.findChild<QLineEdit *>("filter");
         QVERIFY(table);
         QVERIFY(filter);
+        QCOMPARE(table->model()->headerData(11, Qt::Horizontal).toString(), QStringLiteral("Socket"));
+        QCOMPARE(table->model()->headerData(12, Qt::Horizontal).toString(), QStringLiteral("Sent to IP"));
+        QCOMPARE(table->model()->headerData(13, Qt::Horizontal).toString(), QStringLiteral("Received from IP"));
         const QString port = QString::number(ntohs(address.sin_port));
         filter->setText(port);
         QTRY_VERIFY_WITH_TIMEOUT(table->model()->rowCount() > 0, 10000);
@@ -1294,6 +1320,10 @@ private slots:
         for (int row = 0; row < table->model()->rowCount(); ++row) {
             if (table->model()->index(row, 2).data().toString() == port &&
                 table->model()->index(row, 6).data().toString() == QString::number(getpid())) {
+                QCOMPARE(table->model()->index(row, 11).data().toString(),
+                         QString::number(socketStat.st_ino));
+                QCOMPARE(table->model()->index(row, 12).data().toString(), QStringLiteral("-"));
+                QCOMPARE(table->model()->index(row, 13).data().toString(), QStringLiteral("-"));
                 found = true;
             }
         }
@@ -1301,6 +1331,75 @@ private slots:
         filter->setText("netactview-test-nonexistent-filter");
         QCOMPARE(table->model()->rowCount(), 0);
         QCOMPARE(close(fd), 0);
+    }
+
+    void showsProcessAddressRatesOnMatchingConnections()
+    {
+        const int server = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(server >= 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        QCOMPARE(bind(server, reinterpret_cast<sockaddr *>(&address), sizeof address), 0);
+        QCOMPARE(listen(server, 1), 0);
+        socklen_t length = sizeof address;
+        QCOMPARE(getsockname(server, reinterpret_cast<sockaddr *>(&address), &length), 0);
+        const int client = socket(AF_INET, SOCK_STREAM, 0);
+        QVERIFY(client >= 0);
+        QCOMPARE(::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof address), 0);
+        const int peer = accept(server, nullptr, nullptr);
+        QVERIFY(peer >= 0);
+
+        MainWindow window;
+        window.show();
+        auto *table = window.findChild<QTableView *>(QStringLiteral("connections"));
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
+        auto *monitor = window.findChild<PrivilegedProcess *>(QStringLiteral("bandwidthMonitor"));
+        QVERIFY(table && start && monitor);
+        const QString pid = QString::number(getpid());
+        auto matchingRows = [&] {
+            QList<int> rows;
+            for (int row = 0; row < table->model()->rowCount(); ++row) {
+                if (table->model()->index(row, 6).data().toString() == pid &&
+                    table->model()->index(row, 4).data().toString() == QStringLiteral("127.0.0.1") &&
+                    table->model()->index(row, 3).data().toString() == QStringLiteral("ESTABLISHED"))
+                    rows << row;
+            }
+            return rows;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(matchingRows().size(), 2, 10000);
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        monitor->brokerMode = true;
+        const QByteArray records =
+            "{\"ready\":true}\n{\"event\":\"set\",\"id\":1,\"name\":\"test\",\"pid\":" +
+            pid.toUtf8() + ",\"uid\":0,\"device\":\"lo\",\"sent\":100,\"received\":200,"
+            "\"sentRate\":100,\"receivedRate\":200}\n"
+            "{\"event\":\"remote\",\"id\":1,\"address\":\"127.0.0.1\",\"sent\":100,"
+            "\"received\":200,\"sentRate\":100,\"receivedRate\":200}\n";
+        monitor->acceptOutput(records, false);
+        QTRY_VERIFY_WITH_TIMEOUT(table->model()->index(matchingRows().first(), 12)
+                                     .data(Qt::UserRole).toDouble() == 100, 5000);
+        for (int row : matchingRows()) {
+            QCOMPARE(table->model()->index(row, 12).data(Qt::UserRole).toDouble(), 100.0);
+            QCOMPARE(table->model()->index(row, 13).data(Qt::UserRole).toDouble(), 200.0);
+            QVERIFY(!table->model()->index(row, 12).data(Qt::DecorationRole).value<QIcon>().isNull());
+            QVERIFY(!table->model()->index(row, 13).data(Qt::DecorationRole).value<QIcon>().isNull());
+        }
+        monitor->acceptOutput("{\"event\":\"remote\",\"id\":1,\"address\":\"127.0.0.1\",\"sent\":100,"
+                              "\"received\":200,\"sentRate\":0,\"receivedRate\":0}\n", false);
+        QTRY_COMPARE_WITH_TIMEOUT(table->model()->index(matchingRows().first(), 12)
+                                      .data(Qt::UserRole).toDouble(), 0.0, 5000);
+        start->setChecked(false);
+        for (int row : matchingRows()) {
+            QCOMPARE(table->model()->index(row, 12).data().toString(), QStringLiteral("-"));
+            QCOMPARE(table->model()->index(row, 13).data().toString(), QStringLiteral("-"));
+        }
+        QCOMPARE(close(peer), 0);
+        QCOMPARE(close(client), 0);
+        QCOMPARE(close(server), 0);
     }
 
     void tracksClosedConnectionsAndPersistsSettings()

@@ -113,6 +113,32 @@ QString Tracker::rowKey(const Event &event)
     return event.name + QChar(0) + QString::number(event.pid) + QChar(0) + QString::number(event.uid);
 }
 
+QHash<qint64, QHash<QString, Traffic>> Tracker::activeRemoteRates() const
+{
+    QHash<qint64, QHash<QString, Traffic>> result;
+    QHash<qint64, QString> identities;
+    QSet<qint64> ambiguous;
+    for (const Record &record : records) {
+        if (record.pid <= 0 || ambiguous.contains(record.pid))
+            continue;
+        const auto identity = identities.constFind(record.pid);
+        if (identity != identities.cend() && *identity != record.key) {
+            result.remove(record.pid);
+            ambiguous.insert(record.pid);
+            continue;
+        }
+        identities.insert(record.pid, record.key);
+        for (auto it = record.remotes.cbegin(); it != record.remotes.cend(); ++it) {
+            if (it.key() == QLatin1String("other"))
+                continue;
+            Traffic &traffic = result[record.pid][it.key()];
+            traffic.sentRate += it->sentRate;
+            traffic.receivedRate += it->receivedRate;
+        }
+    }
+    return result;
+}
+
 QString Tracker::apply(const Event &event)
 {
     if (event.kind == Event::Remove) {

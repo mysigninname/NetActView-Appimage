@@ -32,6 +32,7 @@
 #include <QNetworkInterface>
 #include <QHostAddress>
 #include <QHostInfo>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,6 +51,7 @@
 #include <QStandardItemModel>
 #include <QStatusBar>
 #include <QPainter>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QStyledItemDelegate>
 #include <QTableView>
@@ -82,7 +84,8 @@ QStringList translatedHeaders()
     QObject::tr("Protocol"), QObject::tr("Local Address"), QObject::tr("Local Port"),
     QObject::tr("State"), QObject::tr("Remote Address"), QObject::tr("Remote Port"),
     QObject::tr("PID"), QObject::tr("Program"), QObject::tr("Command"),
-    QObject::tr("Local Host"), QObject::tr("Remote Host")
+    QObject::tr("Local Host"), QObject::tr("Remote Host"), QObject::tr("Socket"),
+    QObject::tr("Sent to IP"), QObject::tr("Received from IP")
 };
 }
 
@@ -697,6 +700,7 @@ MainWindow::MainWindow()
     bandwidthTable->header()->setStretchLastSection(true);
     bandwidthTable->setItemDelegateForColumn(BandwidthTraffic,
                                              new TrafficBarDelegate(&bandwidthMaximum, bandwidthTable));
+    bandwidthMonitor->setObjectName(QStringLiteral("bandwidthMonitor"));
     bandwidthTable->setColumnWidth(BandwidthProcess, 220);
     bandwidthTable->setColumnWidth(BandwidthTraffic, 160);
     bandwidthGroup->setObjectName(QStringLiteral("bandwidthGroup"));
@@ -1225,6 +1229,8 @@ void MainWindow::renderSnapshot()
         if (entry.closedAt >= 0 && !closedAction->isChecked())
             continue;
         QStringList row = entry.row;
+        row << (entry.inode == QLatin1String("0") ? QString() : entry.inode)
+            << QStringLiteral("-") << QStringLiteral("-");
         if (dnsAction->isChecked()) {
             row[9] = hostnames.value(row[1]);
             row[10] = hostnames.value(row[4]);
@@ -1258,7 +1264,16 @@ void MainWindow::renderSnapshot()
             const qlonglong number = ((col == 2 || col == 5) ? entry.row[col] : row[col]).toLongLong(&numeric);
             item->setData((col == 2 || col == 5 || col == 6) && numeric
                               ? QVariant(number) : QVariant(row[col]), Qt::UserRole);
+            if (col == 11) {
+                bool inodeOk = false;
+                const qulonglong inode = row[col].toULongLong(&inodeOk);
+                if (inodeOk)
+                    item->setData(QVariant::fromValue(inode), Qt::UserRole);
+                item->setToolTip(tr("Socket inode; identifiers may be reused after a socket closes."));
+            }
             item->setData(entry.key, Qt::UserRole + 1);
+            if (col == 0)
+                item->setData(entry.closedAt >= 0, Qt::UserRole + 2);
             if (colorsAction->isChecked() &&
                 (entry.closedAt >= 0 || (entry.addedAt >= 0 && historyClock.elapsed() - entry.addedAt < 3000))) {
                 item->setBackground(entry.closedAt >= 0 ? QColor(255, 215, 215) : QColor(215, 245, 215));
@@ -1268,6 +1283,7 @@ void MainWindow::renderSnapshot()
         }
         model->appendRow(items);
     }
+    updateConnectionTraffic();
     table->setSortingEnabled(true);
     for (int row = 0; row < proxy->rowCount(); ++row) {
         QModelIndex index = proxy->index(row, 0);
@@ -2264,6 +2280,63 @@ void MainWindow::syncBandwidthModel()
         it = bandwidthItems.erase(it);
     }
     bandwidthTable->viewport()->update();
+    updateConnectionTraffic();
+}
+
+void MainWindow::updateConnectionTraffic()
+{
+    const auto rates = bandwidthReady ? bandwidthTracker.activeRemoteRates()
+                                      : QHash<qint64, QHash<QString, bandwidth::Traffic>>{};
+    const QString tip = tr("Rate for this process and remote IP across all its sockets and ports, "
+                           "not this socket alone. Repeated on matching rows. Based on observed IP traffic "
+                           "on the selected Process Bandwidth interface, including headers and retransmissions. "
+                           "Start Process Bandwidth monitoring to collect rates. A dash means no rate is "
+                           "available; zero does not prove no traffic occurred.");
+    auto indicator = [](bool active) {
+        QPixmap pixmap(12, 12);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(active ? QColor(35, 155, 80) : QColor(145, 145, 145));
+        painter.drawEllipse(2, 2, 8, 8);
+        return QIcon(pixmap);
+    };
+    const QIcon activeIcon = indicator(true);
+    const QIcon idleIcon = indicator(false);
+    for (int row = 0; row < model->rowCount(); ++row) {
+        const auto *first = model->item(row, 0);
+        bool pidOk = false;
+        const qint64 pid = model->item(row, 6)->text().toLongLong(&pidOk);
+        QHostAddress address;
+        const QString addressText = model->item(row, 4)->text();
+        const auto process = rates.constFind(pid);
+        const bool validAddress = address.setAddress(addressText);
+        const bandwidth::Traffic *traffic = nullptr;
+        if (bandwidthReady && !first->data(Qt::UserRole + 2).toBool() &&
+            pidOk && process != rates.cend() && validAddress) {
+            const auto remote = process->constFind(address.toString());
+            if (remote != process->cend())
+                traffic = &*remote;
+        }
+        for (int col : {12, 13}) {
+            QStandardItem *item = model->item(row, col);
+            const double rate = traffic ? (col == 12 ? traffic->sentRate : traffic->receivedRate) : 0;
+            const QString text = traffic ? bandwidth::formatRate(rate) : QStringLiteral("-");
+            if (item->text() != text)
+                item->setText(text);
+            const QVariant sort = traffic ? QVariant(rate) : QVariant(-1.0);
+            if (item->data(Qt::UserRole) != sort)
+                item->setData(sort, Qt::UserRole);
+            const int state = traffic ? (rate > 0 ? 2 : 1) : 0;
+            if (item->data(Qt::UserRole + 3).toInt() != state) {
+                item->setIcon(state == 2 ? activeIcon : state == 1 ? idleIcon : QIcon());
+                item->setData(state, Qt::UserRole + 3);
+            }
+            if (item->toolTip() != tip)
+                item->setToolTip(tip);
+        }
+    }
 }
 
 void MainWindow::exportBandwidth()
@@ -2321,6 +2394,7 @@ void MainWindow::clearBandwidthData()
     bandwidthItems.clear();
     bandwidthModel->removeRows(0, bandwidthModel->rowCount());
     bandwidthMaximum = 0;
+    updateConnectionTraffic();
 }
 
 void MainWindow::helperFailed(const QString &message)

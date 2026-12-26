@@ -102,6 +102,28 @@ int main()
                                     "\"received\":%4,\"sentRate\":8,\"receivedRate\":9}")
                          .arg(id).arg(QLatin1String(address)).arg(sent).arg(received).toUtf8().constData());
     };
+    bandwidth::Tracker liveRates;
+    liveRates.apply(parse(set(1, "/usr/bin/falkon", 50, 100, 100).constData()));
+    liveRates.apply(parse(set(2, "/usr/bin/falkon", 50, 50, 50).constData()));
+    liveRates.apply(remoteEvent(1, "192.0.2.1", 60, 70));
+    liveRates.apply(remoteEvent(2, "192.0.2.1", 20, 30));
+    liveRates.apply(remoteEvent(2, "192.0.2.2", 30, 20));
+    auto rates = liveRates.activeRemoteRates();
+    check(rates.value(50).value("192.0.2.1").sentRate == 16 &&
+          rates.value(50).value("192.0.2.1").receivedRate == 18 &&
+          rates.value(50).value("192.0.2.2").sentRate == 8,
+          "sum live rates by process and remote address");
+    liveRates.apply(parse("{\"event\":\"remove\",\"id\":1}"));
+    check(liveRates.activeRemoteRates().value(50).value("192.0.2.1").sentRate == 8,
+          "exclude retired records from live rates");
+    liveRates.apply(parse(set(3, "/usr/bin/other", 50, 1, 1).constData()));
+    check(!liveRates.activeRemoteRates().contains(50), "omit ambiguous process identifiers");
+    liveRates.apply(parse("{\"event\":\"remove\",\"id\":3}"));
+    check(liveRates.activeRemoteRates().value(50).value("192.0.2.1").sentRate == 8,
+          "resume rates once process identity is unambiguous");
+    liveRates.endSession();
+    check(liveRates.activeRemoteRates().isEmpty(), "clear live rates at session end");
+
     bandwidth::Tracker remotes;
     const QString firefox = remotes.apply(parse(set(1, "/usr/bin/firefox", 50, 100, 100).constData()));
     remotes.apply(remoteEvent(1, "192.0.2.1", 60, 70));

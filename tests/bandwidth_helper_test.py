@@ -136,6 +136,8 @@ class BandwidthHelperTest(unittest.TestCase):
             self.assertIsNotNone(remote, "no per-address traffic was reported")
             self.assertEqual(remote["address"], "127.0.0.1")
             self.assertGreater(remote["sent"], 0)
+            self.assertGreater(remote["sentRate"], 0)
+            self.assertGreater(remote["receivedRate"], 0)
 
             # A program that exits within a fraction of a second is still named.
             child = subprocess.run([sys.executable, "-c",

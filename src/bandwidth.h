@@ -59,6 +59,8 @@ public:
     // Returns the key of the changed row, or an empty string when nothing changed.
     QString apply(const Event &event);
     const QHash<QString, Row> &rows() const { return rowsByKey; }
+    // Current rates only, without retired totals. Ambiguous PIDs are omitted.
+    QHash<qint64, QHash<QString, Traffic>> activeRemoteRates() const;
     bool overflowed() const { return overflow; }
     // Call when a helper session ends; record identifiers restart in the next session.
     void endSession();
