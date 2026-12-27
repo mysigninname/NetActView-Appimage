@@ -193,6 +193,87 @@ private slots:
         QVERIFY(!start->isEnabled());
     }
 
+    void monitorInterfacesRefreshWithoutRestart()
+    {
+        MainWindow window;
+        auto *interface = window.findChild<QComboBox *>(QStringLiteral("dnsPeepInterface"));
+        auto *timer = window.findChild<QTimer *>(QStringLiteral("monitorInterfacesTimer"));
+        auto *start = window.findChild<QPushButton *>(QStringLiteral("dnsPeepStart"));
+        auto *status = window.findChild<QLabel *>(QStringLiteral("dnsPeepStatus"));
+        auto *bandwidth = window.findChild<QComboBox *>(QStringLiteral("bandwidthInterface"));
+        auto *bandwidthStart = window.findChild<QPushButton *>(QStringLiteral("bandwidthStart"));
+        auto *bandwidthStatus = window.findChild<QLabel *>(QStringLiteral("bandwidthStatus"));
+        QVERIFY(interface && timer && start && status && bandwidth && bandwidthStart && bandwidthStatus);
+        QCOMPARE(bandwidth->currentData().toString(), QStringLiteral("*"));
+        QString active;
+        for (const auto &networkInterface : QNetworkInterface::allInterfaces()) {
+            if (networkInterface.flags() & QNetworkInterface::IsUp) {
+                active = networkInterface.name();
+                break;
+            }
+        }
+        QVERIFY(!active.isEmpty());
+        const int activeIndex = interface->findData(active);
+        QVERIFY(activeIndex > 0);
+        interface->removeItem(activeIndex);
+        const int bandwidthIndex = bandwidth->findData(active);
+        QVERIFY(bandwidthIndex > 0);
+        bandwidth->removeItem(bandwidthIndex);
+        QVERIFY(interface->findData(active) < 0);
+        QTRY_VERIFY_WITH_TIMEOUT(interface->findData(active) > 0, 5000);
+        QVERIFY(bandwidth->findData(active) > 0);
+        QCOMPARE(bandwidth->currentData().toString(), QStringLiteral("*"));
+        QVERIFY(interface->isEnabled());
+
+        interface->setCurrentIndex(interface->findData(active));
+        bandwidth->setCurrentIndex(bandwidth->findData(active));
+        interface->addItem(QStringLiteral("stale"), QStringLiteral("stale-test-interface"));
+        bandwidth->addItem(QStringLiteral("stale"), QStringLiteral("stale-test-interface"));
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QCOMPARE(interface->currentData().toString(), active);
+        QCOMPARE(bandwidth->currentData().toString(), active);
+        QCOMPARE(interface->findData(QStringLiteral("stale-test-interface")), -1);
+        QCOMPARE(bandwidth->findData(QStringLiteral("stale-test-interface")), -1);
+
+        interface->addItem(QStringLiteral("removed"), QStringLiteral("removed-test-interface"));
+        interface->setCurrentIndex(interface->findData(QStringLiteral("removed-test-interface")));
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(true);
+        }
+        bandwidth->addItem(QStringLiteral("stale"), QStringLiteral("stale-test-interface"));
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QCOMPARE(interface->currentData().toString(), QStringLiteral("removed-test-interface"));
+        QCOMPARE(bandwidth->findData(QStringLiteral("stale-test-interface")), -1);
+        {
+            const QSignalBlocker blocker(start);
+            start->setChecked(false);
+        }
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QVERIFY(interface->currentData().toString().isEmpty());
+        QVERIFY(!start->isEnabled());
+        QVERIFY(status->text().contains(QStringLiteral("no longer available")));
+
+        bandwidth->addItem(QStringLiteral("removed"), QStringLiteral("removed-test-interface"));
+        bandwidth->setCurrentIndex(bandwidth->findData(QStringLiteral("removed-test-interface")));
+        {
+            const QSignalBlocker blocker(bandwidthStart);
+            bandwidthStart->setChecked(true);
+        }
+        interface->addItem(QStringLiteral("stale"), QStringLiteral("stale-test-interface"));
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QCOMPARE(bandwidth->currentData().toString(), QStringLiteral("removed-test-interface"));
+        QCOMPARE(interface->findData(QStringLiteral("stale-test-interface")), -1);
+        {
+            const QSignalBlocker blocker(bandwidthStart);
+            bandwidthStart->setChecked(false);
+        }
+        QVERIFY(QMetaObject::invokeMethod(timer, "timeout"));
+        QVERIFY(bandwidth->currentData().toString().isEmpty());
+        QVERIFY(!bandwidthStart->isEnabled());
+        QVERIFY(bandwidthStatus->text().contains(QStringLiteral("no longer available")));
+    }
+
     void helperStatusWithoutAppImage()
     {
         const bool hadSharun = qEnvironmentVariableIsSet("SHARUN_DIR");

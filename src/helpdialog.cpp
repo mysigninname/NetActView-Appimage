@@ -114,6 +114,7 @@ HelpDialog::HelpDialog(QWidget *parent, HelpTopic initialTopic) : QDialog(parent
             "lost events or discarded old records mean the list may be incomplete. No packet contents are read.</p>")},
         {HelpTopic::Dns, tr("DNS History"),
          tr("<h2>DNS History</h2>"
+            "<p>The interface list refreshes while capture is stopped, including newly connected interfaces.</p>"
             "<p>Install the privileged helpers, then select an interface and press <b>Start capture</b>. Capture is opt-in and uses "
             "the shared privileged session. DNS History records plaintext UDP and TCP DNS on port 53 on that interface. "
             "Select loopback for a local DNS stub. Encrypted DNS cannot be decoded.</p>"
@@ -132,6 +133,7 @@ HelpDialog::HelpDialog(QWidget *parent, HelpTopic initialTopic) : QDialog(parent
             "history is not saved automatically. Right-click a row to copy selected rows or a column.</p>")},
         {HelpTopic::Bandwidth, tr("Process Bandwidth"),
          tr("<h2>Process Bandwidth</h2>"
+            "<p>The interface list refreshes while monitoring is stopped, including newly connected interfaces.</p>"
             "<p>Install the privileged helpers, select an interface or all active non-loopback interfaces, then press "
             "<b>Start monitoring</b>. This requires an active shared privileged session, Linux 5.15 or "
             "later, kernel BTF and cgroup v2. After loading its eBPF programs, the helper runs as "

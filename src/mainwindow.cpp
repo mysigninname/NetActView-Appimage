@@ -89,6 +89,41 @@ QStringList translatedHeaders()
 };
 }
 
+QList<QPair<QString, QString>> activeInterfaces()
+{
+    QList<QPair<QString, QString>> result;
+    for (const auto &interface : QNetworkInterface::allInterfaces()) {
+        if (!(interface.flags() & QNetworkInterface::IsUp))
+            continue;
+        result.append({interface.humanReadableName().isEmpty()
+                           ? interface.name() : interface.humanReadableName() + " (" + interface.name() + ")",
+                       interface.name()});
+    }
+    return result;
+}
+
+enum class InterfaceUpdate { Unchanged, Updated, SelectionRemoved };
+
+InterfaceUpdate updateInterfaces(QComboBox *combo, const QList<QPair<QString, QString>> &interfaces,
+                                 int missingIndex)
+{
+    bool unchanged = combo->count() == interfaces.size() + 1;
+    for (int i = 0; unchanged && i < interfaces.size(); ++i)
+        unchanged = combo->itemText(i + 1) == interfaces[i].first &&
+                    combo->itemData(i + 1).toString() == interfaces[i].second;
+    if (unchanged)
+        return InterfaceUpdate::Unchanged;
+    const QString selected = combo->currentData().toString();
+    const QSignalBlocker blocker(combo);
+    while (combo->count() > 1)
+        combo->removeItem(1);
+    for (const auto &interface : interfaces)
+        combo->addItem(interface.first, interface.second);
+    const int index = combo->findData(selected);
+    combo->setCurrentIndex(index >= 0 ? index : missingIndex);
+    return index < 0 && !selected.isEmpty() ? InterfaceUpdate::SelectionRemoved : InterfaceUpdate::Updated;
+}
+
 class ConnectionFilter : public QSortFilterProxyModel
 {
 public:
@@ -638,14 +673,9 @@ MainWindow::MainWindow()
     dnsFilter->setPlaceholderText(tr("Search DNS names, addresses or answers"));
     dnsFilter->setMaxLength(1024);
     dnsInterface->setObjectName(QStringLiteral("dnsPeepInterface"));
-    for (const auto &interface : QNetworkInterface::allInterfaces()) {
-        if (!(interface.flags() & QNetworkInterface::IsUp))
-            continue;
-        dnsInterface->addItem(interface.humanReadableName().isEmpty()
-                                  ? interface.name() : interface.humanReadableName() + " (" + interface.name() + ")",
-                              interface.name());
-    }
-    dnsInterface->insertItem(0, tr("Select interface"), QString());
+    dnsInterface->addItem(tr("Select interface"), QString());
+    for (const auto &interface : activeInterfaces())
+        dnsInterface->addItem(interface.first, interface.second);
     dnsInterface->setCurrentIndex(0);
     dnsStart->setObjectName(QStringLiteral("dnsPeepStart"));
     dnsCapture->setObjectName(QStringLiteral("dnsCaptureProcess"));
@@ -747,9 +777,11 @@ MainWindow::MainWindow()
     connect(bandwidthFilter, &QLineEdit::textChanged, this, [this](const QString &text) {
         bandwidthProxy->setFilterRegularExpression(QRegularExpression::escape(text));
     });
+    connect(bandwidthInterface, &QComboBox::currentIndexChanged, this, &MainWindow::updateBandwidthControls);
     connect(bandwidthStart, &QPushButton::toggled, this, [this](bool enabled) {
         if (enabled) startBandwidth(); else stopBandwidth();
         updateBandwidthControls();
+        if (!enabled) refreshMonitorInterfaces();
     });
     connect(clearBandwidth, &QPushButton::clicked, this, &MainWindow::clearBandwidthData);
     connect(exportBandwidth, &QPushButton::clicked, this, &MainWindow::exportBandwidth);
@@ -784,12 +816,22 @@ MainWindow::MainWindow()
     connect(dnsStart, &QPushButton::toggled, this, [this](bool enabled) {
         if (enabled) startDnsCapture(); else stopDnsCapture();
         updateDnsControls();
+        if (!enabled) refreshMonitorInterfaces();
     });
     connect(clearDns, &QPushButton::clicked, this, &MainWindow::clearDnsData);
     connect(exportDns, &QPushButton::clicked, this, &MainWindow::exportDnsData);
     dnsCaptureAvailable = trustedFile(QString::fromUtf8(NETACTVIEW_DNS_CAPTURE_PATH), true) &&
                           trustedFile(QString::fromUtf8(NETACTVIEW_DNS_POLICY_PATH), false);
     connect(dnsCapture, &PrivilegedProcess::stateChanged, this, [this] { updateDnsControls(); });
+    auto *interfacesTimer = new QTimer(this);
+    interfacesTimer->setObjectName(QStringLiteral("monitorInterfacesTimer"));
+    interfacesTimer->setInterval(2000);
+    connect(interfacesTimer, &QTimer::timeout, this, &MainWindow::refreshMonitorInterfaces);
+    interfacesTimer->start();
+    connect(tabs, &QTabWidget::currentChanged, this, [this, dnsPage, bandwidthPage](int) {
+        if (tabs->currentWidget() == dnsPage || tabs->currentWidget() == bandwidthPage)
+            refreshMonitorInterfaces();
+    });
     dnsAttributionExpiryTimer.setInterval(1000);
     connect(&dnsAttributionExpiryTimer, &QTimer::timeout,
             this, &MainWindow::pruneDnsAttributionEvents);
@@ -1474,6 +1516,35 @@ void MainWindow::updateDnsControls()
     dnsAttribution->setEnabled(!running && dnsCaptureAvailable);
 }
 
+void MainWindow::refreshMonitorInterfaces()
+{
+    const auto interfaces = activeInterfaces();
+    if (!dnsStart->isChecked() && dnsCapture->state() == QProcess::NotRunning) {
+        const auto result = updateInterfaces(dnsInterface, interfaces, 0);
+        if (result != InterfaceUpdate::Unchanged) {
+            updateDnsControls();
+            if (result == InterfaceUpdate::SelectionRemoved) {
+                dnsStatus->setText(tr("The selected network interface is no longer available. Select an interface."));
+            } else if (dnsInterface->count() <= 1 &&
+                       (dnsStatus->text() == tr("Capture stopped. No DNS packets are recorded.") ||
+                        dnsStatus->text() == tr("Use Edit > Install or update privileged helpers before starting capture."))) {
+                dnsStatus->setText(tr("No active network interfaces are available."));
+            } else if (dnsInterface->count() > 1 && dnsStatus->text() == tr("No active network interfaces are available.")) {
+                dnsStatus->setText(dnsCaptureAvailable
+                                       ? tr("Capture stopped. No DNS packets are recorded.")
+                                       : tr("Use Edit > Install or update privileged helpers before starting capture."));
+            }
+        }
+    }
+    if (!bandwidthStart->isChecked() && bandwidthMonitor->state() == QProcess::NotRunning) {
+        const auto result = updateInterfaces(bandwidthInterface, interfaces, -1);
+        if (result != InterfaceUpdate::Unchanged)
+            updateBandwidthControls();
+        if (result == InterfaceUpdate::SelectionRemoved)
+            bandwidthStatus->setText(tr("The selected network interface is no longer available. Select an interface."));
+    }
+}
+
 void MainWindow::dnsAttributionFailed(const QString &message)
 {
     qWarning().noquote() << tr("DNS process attribution unavailable: %1").arg(message);
@@ -2069,7 +2140,8 @@ void MainWindow::updateBandwidthControls()
 {
     const bool running = bandwidthStart->isChecked() || bandwidthMonitor->state() != QProcess::NotRunning;
     bandwidthInterface->setEnabled(!running);
-    bandwidthStart->setEnabled(running || bandwidthAvailable);
+    bandwidthStart->setEnabled(running ||
+                               (bandwidthAvailable && !bandwidthInterface->currentData().toString().isEmpty()));
     bandwidthStart->setText(running ? tr("Stop monitoring") : tr("Start monitoring"));
 }
 

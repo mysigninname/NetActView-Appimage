@@ -56,7 +56,10 @@ retransmissions; incomplete capture or attribution means zero does not prove
 there was no traffic.
 
 DNS History is opt-in and captures plaintext UDP/TCP port 53 traffic only on a
-user-selected interface. The GUI never requests root privileges directly.
+user-selected interface. The DNS History and Process Bandwidth interface lists
+refresh while their respective monitors are stopped, so newly connected interfaces
+can be selected without restarting. The GUI never
+requests root privileges directly.
 Capture is kept in memory (4096 rows), and encrypted DNS cannot be decrypted.
 Use Clear or Export explicitly; DNS history is not saved automatically.
 In DNS History, right-click a row to copy the selected rows or the clicked

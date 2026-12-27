@@ -120,6 +120,7 @@ private:
     void clearDnsData();
     void updateDnsFilter();
     void updateDnsControls();
+    void refreshMonitorInterfaces();
     void attributeDnsRows(const QString &key);
     void pruneDnsAttributionEvents();
     void exportTable(QSortFilterProxyModel *source, const QString &title, const QString &emptyMessage,
